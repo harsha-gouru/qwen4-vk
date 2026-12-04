@@ -41,7 +41,15 @@ Measured on Omarchy (Arch Linux, RADV Vulkan 1.3, AMD Radeon AI PRO R9700 `gfx12
 
 ---
 
+![Qwen4-35B-A3B vs llama.cpp Vulkan on AMD R9700](docs/charts/01_qwen4_vs_llamacpp.png)
+
+---
+
 ## Key Vulkan Optimizations That Took Decode from `44 → 147 tok/s`
+
+![Step-by-Step Optimization Ladder](docs/charts/02_qwen4_optimization_ladder.png)
+
+![VkQueryPool GPU Breakdown](docs/charts/03_qwen4_gpu_breakdown.png)
 
 1. **Per-row FP8 dense + `lm_head` (`matvec_fp8.comp` with `s_lut[256]` LDS):** cut active decode bandwidth from `5.45 → 2.85 GiB/tok` and freed `2.11 GiB` VRAM.
 2. **Parallel Wave64 subgroup `moe_router.comp`:** replaced a serial thread-0 `8×256` loop (`5.69 ms`) with 8 Wave64 `subgroupMax`/`subgroupMin` rounds (`0.35 ms`, **16.3× faster**).
