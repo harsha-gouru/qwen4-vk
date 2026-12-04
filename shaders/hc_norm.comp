@@ -1,0 +1,41 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// Grouped RMSNorm over [B, hc, H] with F32 (+1 folded) gamma [hc, H].
+// Dispatch: x = hc, y = B
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t out_addr;
+    uint H;
+    uint hc;
+    float eps;
+} pc;
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = (b * pc.hc + c) * pc.H;
+    uint wbase = c * pc.H;
+    F32In xin = F32In(pc.x_addr);
+    F32In win = F32In(pc.w_addr);
+    F32Out xout = F32Out(pc.out_addr);
+
+    float ss = 0.0;
+    for (uint i = tid; i < pc.H; i += 64u) {
+        float v = xin.v[base + i];
+        ss += v * v;
+    }
+    ss = subgroupAdd(ss);
+    float inv = inversesqrt(ss / float(pc.H) + pc.eps);
+    for (uint i = tid; i < pc.H; i += 64u) {
+        xout.v[base + i] = xin.v[base + i] * inv * win.v[wbase + i];
+    }
+}

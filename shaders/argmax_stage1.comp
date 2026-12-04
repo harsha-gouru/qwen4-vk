@@ -1,0 +1,50 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out { uint  v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;
+    uint64_t part_val_addr;
+    uint64_t part_idx_addr;
+    uint n;
+} pc;
+
+shared float sv[256];
+shared uint  si[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * 256u;
+
+    F32In src = F32In(pc.logits_addr);
+    float best_v = -3.4e38;
+    uint  best_i = 0u;
+    for (uint i = gid; i < pc.n; i += stride) {
+        float val = src.v[i];
+        if (val > best_v) {
+            best_v = val;
+            best_i = i;
+        }
+    }
+    sv[tid] = best_v;
+    si[tid] = best_i;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s && sv[tid + s] > sv[tid]) {
+            sv[tid] = sv[tid + s];
+            si[tid] = si[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        F32Out(pc.part_val_addr).v[gl_WorkGroupID.x] = sv[0];
+        U32Out(pc.part_idx_addr).v[gl_WorkGroupID.x] = si[0];
+    }
+}

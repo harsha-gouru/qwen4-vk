@@ -1,0 +1,58 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x = 32, local_size_y = 8) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer UVec4In { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Vec4In  { vec4  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32Out  { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint rows;
+    uint cols;
+} pc;
+
+vec2 unpack_bf16x2(uint packed) {
+    return vec2(uintBitsToFloat((packed & 0xFFFFu) << 16), uintBitsToFloat(packed & 0xFFFF0000u));
+}
+
+void main() {
+    uint ly = gl_LocalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x * 8u + ly;
+    if (r >= pc.rows) return;
+
+    uint n_v8 = pc.cols >> 3;
+    UVec4In wbuf = UVec4In(pc.w_addr + uint64_t(r) * uint64_t(pc.cols) * 2ul);
+    Vec4In  xbuf = Vec4In(pc.x_addr);
+
+    float acc = 0.0;
+    uint i = lx;
+    for (; i + 32u < n_v8; i += 64u) {
+        uvec4 wA = wbuf.v[i];
+        uvec4 wB = wbuf.v[i + 32u];
+        vec4 xA0 = xbuf.v[2u * i];
+        vec4 xA1 = xbuf.v[2u * i + 1u];
+        vec4 xB0 = xbuf.v[2u * (i + 32u)];
+        vec4 xB1 = xbuf.v[2u * (i + 32u) + 1u];
+        acc += dot(vec4(unpack_bf16x2(wA.x), unpack_bf16x2(wA.y)), xA0)
+             + dot(vec4(unpack_bf16x2(wA.z), unpack_bf16x2(wA.w)), xA1)
+             + dot(vec4(unpack_bf16x2(wB.x), unpack_bf16x2(wB.y)), xB0)
+             + dot(vec4(unpack_bf16x2(wB.z), unpack_bf16x2(wB.w)), xB1);
+    }
+    if (i < n_v8) {
+        uvec4 w = wbuf.v[i];
+        vec4 x0 = xbuf.v[2u * i];
+        vec4 x1 = xbuf.v[2u * i + 1u];
+        acc += dot(vec4(unpack_bf16x2(w.x), unpack_bf16x2(w.y)), x0)
+             + dot(vec4(unpack_bf16x2(w.z), unpack_bf16x2(w.w)), x1);
+    }
+    acc = subgroupClusteredAdd(acc, 32u);
+    if (lx == 0u) {
+        F32Out(pc.y_addr).v[r] = acc;
+    }
+}

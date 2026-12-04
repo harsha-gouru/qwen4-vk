@@ -1,0 +1,95 @@
+[
+  {
+    "engine": "qwen4-vk (NVFP4 MoE + FP8 dense + MTP K=3, ctx=262144)",
+    "load_s": 5.19,
+    "vram_gib": 26.98,
+    "runs": {
+      "code_47": {
+        "prompt_tokens": 47,
+        "completion_tokens": 160,
+        "prefill_tps": 304.2,
+        "decode_tps": 98.4,
+        "wall_s": 1.79,
+        "content_preview": "# Fibonacci with Dynamic Programming\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute"
+      },
+      "needle_5.6k": {
+        "prompt_tokens": 5662,
+        "completion_tokens": 12,
+        "prefill_tps": 1405.3,
+        "decode_tps": 90.8,
+        "wall_s": 4.18,
+        "content_preview": "COBALT-FALCON-9472"
+      },
+      "needle_16k": {
+        "prompt_tokens": 16064,
+        "completion_tokens": 13,
+        "prefill_tps": 1475.2,
+        "decode_tps": 88.7,
+        "wall_s": 11.06,
+        "content_preview": "TITANIUM-HAWK-3141"
+      }
+    }
+  },
+  {
+    "engine": "llama.cpp-vk (Q4_K_M, mtp=True, ctx=262144)",
+    "load_s": 6.77,
+    "vram_gib": 30.97,
+    "runs": {
+      "code_47": {
+        "prompt_tokens": 47,
+        "completion_tokens": 160,
+        "prefill_tps": 64.8,
+        "decode_tps": 84.7,
+        "wall_s": 2.6,
+        "content_preview": "# Fibonacci via Dynamic Programming\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute "
+      },
+      "needle_5.6k": {
+        "prompt_tokens": 5662,
+        "completion_tokens": 12,
+        "prefill_tps": 1461.0,
+        "decode_tps": 75.3,
+        "wall_s": 4.05,
+        "content_preview": "COBALT-FALCON-9472"
+      },
+      "needle_16k": {
+        "prompt_tokens": 16064,
+        "completion_tokens": 13,
+        "prefill_tps": 1618.5,
+        "decode_tps": 96.6,
+        "wall_s": 10.1,
+        "content_preview": "TITANIUM-HAWK-3141"
+      }
+    }
+  },
+  {
+    "engine": "llama.cpp-vk (Q4_K_M, mtp=False, ctx=262144)",
+    "load_s": 5.38,
+    "vram_gib": 29.33,
+    "runs": {
+      "code_47": {
+        "prompt_tokens": 47,
+        "completion_tokens": 160,
+        "prefill_tps": 257.4,
+        "decode_tps": 85.4,
+        "wall_s": 2.05,
+        "content_preview": "# Fibonacci via Dynamic Programming\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute "
+      },
+      "needle_5.6k": {
+        "prompt_tokens": 5662,
+        "completion_tokens": 12,
+        "prefill_tps": 3726.5,
+        "decode_tps": 85.8,
+        "wall_s": 1.67,
+        "content_preview": "COBALT-FALCON-9472"
+      },
+      "needle_16k": {
+        "prompt_tokens": 16064,
+        "completion_tokens": 13,
+        "prefill_tps": 3783.7,
+        "decode_tps": 83.2,
+        "wall_s": 4.45,
+        "content_preview": "TITANIUM-HAWK-3141"
+      }
+    }
+  }
+]

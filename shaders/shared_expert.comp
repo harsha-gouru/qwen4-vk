@@ -1,0 +1,36 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer           F32RW  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// mode 0: SwiGLU on interleaved [B, 2*I] -> [B, I]
+// mode 1: moe_out[b, i] += sigmoid(sh_gate[b]) * sh_out[b, i]
+// Dispatch: x = ceil(D / 64), y = B
+layout(push_constant) uniform PC {
+    uint64_t a_addr;   // mode 0: w13_out [B, 2*I]; mode 1: moe_out [B, H] (RW)
+    uint64_t b_addr;   // mode 0: sh_mid [B, I] (W); mode 1: sh_out [B, H] (R)
+    uint64_t c_addr;   // mode 1: sh_gate [B] (R)
+    uint D;
+    uint mode;
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (i >= pc.D) return;
+    if (pc.mode == 0u) {
+        F32In w13 = F32In(pc.a_addr);
+        uint base = b * (2u * pc.D) + 2u * i;
+        float g = w13.v[base];
+        float u = w13.v[base + 1u];
+        F32Out(pc.b_addr).v[b * pc.D + i] = (g / (1.0 + exp(-g))) * u;
+    } else {
+        float sg = 1.0 / (1.0 + exp(-F32In(pc.c_addr).v[b]));
+        uint idx = b * pc.D + i;
+        F32RW(pc.a_addr).v[idx] += sg * F32In(pc.b_addr).v[idx];
+    }
+}

@@ -1,0 +1,140 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out { uint  v[]; };
+
+// GPU 2-pass 8-bit MSB Radix-Select Top-512 + in-LDS 512-element Bitonic Sort.
+// Zero CPU syncs! Runs in 1 workgroup per token b (grid = (1, B, 1)).
+layout(push_constant) uniform PC {
+    uint64_t scores_addr;    // [B, n_pool_stride] F32
+    uint64_t sel_pools_addr; // [B, 512] uint32
+    uint pos0;
+    uint n_pool_stride;
+} pc;
+
+shared uint s_hist[256];
+shared uint s_b0;
+shared uint s_rem0;
+shared uint s_thresh16;
+shared uint s_cnt;
+shared uint s_out[512];
+
+uint float_to_key(float s) {
+    uint u = floatBitsToUint(s);
+    return ((u & 0x80000000u) != 0u) ? ~u : (u ^ 0x80000000u);
+}
+
+void main() {
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint qpos = pc.pos0 + b;
+    uint np = (qpos + 1u) >> 2u;
+    if (np <= 512u) return;
+
+    F32In sc = F32In(pc.scores_addr);
+    uint sbase = b * pc.n_pool_stride;
+
+    // Pass 1: histogram on top byte (bits 31..24)
+    s_hist[tid] = 0u;
+    barrier();
+    for (uint p = tid; p < np; p += 256u) {
+        uint key = float_to_key(sc.v[sbase + p]);
+        atomicAdd(s_hist[key >> 24u], 1u);
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint acc = 0u;
+        uint b0 = 0u;
+        for (int i = 255; i >= 0; --i) {
+            uint c = s_hist[i];
+            if (acc + c >= 512u) {
+                b0 = uint(i);
+                s_b0 = b0;
+                s_rem0 = 512u - acc;
+                break;
+            }
+            acc += c;
+        }
+    }
+    barrier();
+
+    // Pass 2: histogram on second byte (bits 23..16) for elements matching b0
+    s_hist[tid] = 0u;
+    barrier();
+    uint b0 = s_b0;
+    for (uint p = tid; p < np; p += 256u) {
+        uint key = float_to_key(sc.v[sbase + p]);
+        if ((key >> 24u) == b0) {
+            atomicAdd(s_hist[(key >> 16u) & 255u], 1u);
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint acc = 0u;
+        uint rem0 = s_rem0;
+        uint b1 = 0u;
+        for (int i = 255; i >= 0; --i) {
+            uint c = s_hist[i];
+            if (acc + c >= rem0) {
+                b1 = uint(i);
+                break;
+            }
+            acc += c;
+        }
+        s_thresh16 = (b0 << 8u) | b1;
+        s_cnt = 0u;
+    }
+    barrier();
+
+    uint thresh16 = s_thresh16;
+    // Pass 3: emit strictly greater than thresh16
+    for (uint p = tid; p < np; p += 256u) {
+        uint k16 = float_to_key(sc.v[sbase + p]) >> 16u;
+        if (k16 > thresh16) {
+            uint idx = atomicAdd(s_cnt, 1u);
+            if (idx < 512u) s_out[idx] = p;
+        }
+    }
+    barrier();
+
+    // Pass 4: fill remaining slots with exact ties == thresh16
+    for (uint p = tid; p < np; p += 256u) {
+        uint k16 = float_to_key(sc.v[sbase + p]) >> 16u;
+        if (k16 == thresh16) {
+            uint idx = atomicAdd(s_cnt, 1u);
+            if (idx < 512u) s_out[idx] = p;
+        }
+    }
+    barrier();
+
+    // Pass 5: in-LDS 512-element Bitonic Sort (ascending pool order for KV cache locality)
+    for (uint k = 2u; k <= 512u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            // Each of 256 threads handles 2 indices
+            for (uint pass = 0u; pass < 2u; ++pass) {
+                uint i = tid + pass * 256u;
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    bool asc = ((i & k) == 0u);
+                    uint a = s_out[i];
+                    uint bv = s_out[ixj];
+                    if ((asc && a > bv) || (!asc && a < bv)) {
+                        s_out[i] = bv;
+                        s_out[ixj] = a;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    U32Out dst = U32Out(pc.sel_pools_addr);
+    uint obase = b * 512u;
+    dst.v[obase + tid]        = s_out[tid];
+    dst.v[obase + tid + 256u] = s_out[tid + 256u];
+}

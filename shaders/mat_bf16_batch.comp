@@ -1,0 +1,56 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Arbitrary B >= 1 BF16 batch matmul tiled 8 tokens per WG.y (supports MAX_BATCH=64+).
+// Dispatch: x = ceil(rows / 8), y = ceil(B / 8)
+layout(local_size_x = 32, local_size_y = 8) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer UVec4In { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Vec4In  { vec4  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32Out  { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;
+    uint64_t x_addr;
+    uint64_t y_addr;
+    uint rows;
+    uint cols;
+    uint batch;
+} pc;
+
+vec2 unpack_bf16x2(uint packed) {
+    return vec2(uintBitsToFloat((packed & 0xFFFFu) << 16), uintBitsToFloat(packed & 0xFFFF0000u));
+}
+
+void main() {
+    uint ly = gl_LocalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x * 8u + ly;
+    if (r >= pc.rows) return;
+
+    uint t0 = gl_WorkGroupID.y * 8u;
+    uint nt = min(8u, pc.batch - t0);
+    uint n_v8 = pc.cols >> 3;
+    uint x_v4_stride = pc.cols >> 2;
+    UVec4In wbuf = UVec4In(pc.w_addr + uint64_t(r) * uint64_t(pc.cols) * 2ul);
+    Vec4In  xbuf = Vec4In(pc.x_addr + uint64_t(t0) * uint64_t(pc.cols) * 4ul);
+
+    float acc[8];
+    for (uint b = 0u; b < 8u; b++) acc[b] = 0.0;
+
+    for (uint i = lx; i < n_v8; i += 32u) {
+        uvec4 w = wbuf.v[i];
+        vec4 w0 = vec4(unpack_bf16x2(w.x), unpack_bf16x2(w.y));
+        vec4 w1 = vec4(unpack_bf16x2(w.z), unpack_bf16x2(w.w));
+        for (uint b = 0u; b < nt; b++) {
+            uint xb = b * x_v4_stride + 2u * i;
+            acc[b] += dot(w0, xbuf.v[xb]) + dot(w1, xbuf.v[xb + 1u]);
+        }
+    }
+    F32Out ybuf = F32Out(pc.y_addr);
+    for (uint b = 0u; b < nt; b++) {
+        float s = subgroupClusteredAdd(acc[b], 32u);
+        if (lx == 0u) ybuf.v[(t0 + b) * pc.rows + r] = s;
+    }
+}

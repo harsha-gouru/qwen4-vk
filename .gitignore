@@ -1,0 +1,15 @@
+# Compiled engine and SPIR-V shader binaries
+qwen4_vk
+shaders/*.spv
+
+# Downloaded weights, packed binaries, and logs
+models/
+*.bin
+*.log
+*.kv
+
+# Python env and caches
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

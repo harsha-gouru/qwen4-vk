@@ -1,0 +1,77 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out { uint  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// Parallel Wave64 subgroup 256-expert Softmax -> Top-8 + normalize weights for B >= 1.
+// Zero LDS, zero serial 256-element loops!
+// Dispatch: x = B
+layout(push_constant) uniform PC {
+    uint64_t logits_addr; // [B, 256]
+    uint64_t ids_addr;    // [B, 8] uint32
+    uint64_t topw_addr;   // [B, 8] float32
+    uint E;
+    uint K;
+} pc;
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    F32In lin = F32In(pc.logits_addr);
+    uint base = b * pc.E;
+
+    float p0 = lin.v[base + tid];
+    float p1 = lin.v[base + tid + 64u];
+    float p2 = lin.v[base + tid + 128u];
+    float p3 = lin.v[base + tid + 192u];
+
+    float mx = subgroupMax(max(max(p0, p1), max(p2, p3)));
+    p0 = exp(p0 - mx);
+    p1 = exp(p1 - mx);
+    p2 = exp(p2 - mx);
+    p3 = exp(p3 - mx);
+
+    float inv_sum = 1.0 / subgroupAdd(p0 + p1 + p2 + p3);
+    p0 *= inv_sum; p1 *= inv_sum; p2 *= inv_sum; p3 *= inv_sum;
+
+    uint best_id[8];
+    float best_w[8];
+    float wsum = 0.0;
+
+    for (uint k = 0u; k < pc.K; ++k) {
+        float lv = p0; uint li = tid;
+        if (p1 > lv) { lv = p1; li = tid + 64u; }
+        if (p2 > lv) { lv = p2; li = tid + 128u; }
+        if (p3 > lv) { lv = p3; li = tid + 192u; }
+
+        float gv = subgroupMax(lv);
+        uint win = subgroupMin((lv == gv) ? li : 0xFFFFFFFFu);
+
+        if (win == tid)             p0 = -2.0;
+        else if (win == tid + 64u)  p1 = -2.0;
+        else if (win == tid + 128u) p2 = -2.0;
+        else if (win == tid + 192u) p3 = -2.0;
+
+        if (tid == 0u) {
+            best_id[k] = win;
+            best_w[k] = gv;
+            wsum += gv;
+        }
+    }
+
+    if (tid == 0u) {
+        float inv_w = (wsum > 1e-12) ? (1.0 / wsum) : (1.0 / float(pc.K));
+        U32Out iout = U32Out(pc.ids_addr);
+        F32Out wout = F32Out(pc.topw_addr);
+        uint obase = b * pc.K;
+        for (uint k = 0u; k < pc.K; ++k) {
+            iout.v[obase + k] = best_id[k];
+            wout.v[obase + k] = best_w[k] * inv_w;
+        }
+    }
+}

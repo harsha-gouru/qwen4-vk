@@ -1,0 +1,119 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out { uint  v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t qfull_addr;
+    uint64_t k_addr;
+    uint64_t v_addr;
+    uint64_t idx_k_addr;
+    uint64_t qn_addr;
+    uint64_t kn_addr;
+    uint64_t q_out_addr;
+    uint64_t g_out_addr;
+    uint64_t kc_addr;
+    uint64_t vc_addr;
+    uint64_t idx_raw_addr;
+    uint pos0;
+    uint n_q;
+    uint n_kv;
+    uint D;
+    uint rot_dim;
+    uint idx_D;
+    float eps;
+    float rope_theta;
+} pc;
+
+shared float s_buf[256];
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = pc.pos0 + b;
+    uint half_rot = pc.rot_dim >> 1u;
+
+    if (wg < pc.n_q) {
+        uint h = wg;
+        uint qf_base = (b * pc.n_q + h) * (2u * pc.D);
+        uint o_base  = (b * pc.n_q + h) * pc.D;
+        F32In qf = F32In(pc.qfull_addr);
+        F32In qn = F32In(pc.qn_addr);
+        F32Out qo = F32Out(pc.q_out_addr);
+        F32Out go = F32Out(pc.g_out_addr);
+
+        float ss = 0.0;
+        for (uint i = tid; i < pc.D; i += 64u) {
+            float v = qf.v[qf_base + i];
+            s_buf[i] = v;
+            ss += v * v;
+            go.v[o_base + i] = qf.v[qf_base + pc.D + i];
+        }
+        float inv = inversesqrt(subgroupAdd(ss) / float(pc.D) + pc.eps);
+        for (uint i = tid; i < pc.D; i += 64u) s_buf[i] = s_buf[i] * inv * qn.v[i];
+        barrier();
+
+        if (tid < half_rot) {
+            float freq = pow(pc.rope_theta, -2.0 * float(tid) / float(pc.rot_dim));
+            float ang = float(pos) * freq;
+            float c = cos(ang), s = sin(ang);
+            float x0 = s_buf[tid], x1 = s_buf[tid + half_rot];
+            s_buf[tid] = x0 * c - x1 * s;
+            s_buf[tid + half_rot] = x0 * s + x1 * c;
+        }
+        barrier();
+        for (uint i = tid; i < pc.D; i += 64u) qo.v[o_base + i] = s_buf[i];
+    } else if (wg < pc.n_q + pc.n_kv) {
+        uint h = wg - pc.n_q;
+        uint src_base = (b * pc.n_kv + h) * pc.D;
+        uint64_t dst_u32_base = (uint64_t(pos) * uint64_t(pc.n_kv) + uint64_t(h)) * uint64_t(pc.D >> 1u);
+        F32In kin = F32In(pc.k_addr);
+        F32In vin = F32In(pc.v_addr);
+        F32In kn  = F32In(pc.kn_addr);
+
+        float ss = 0.0;
+        for (uint i = tid; i < pc.D; i += 64u) {
+            float v = kin.v[src_base + i];
+            s_buf[i] = v;
+            ss += v * v;
+        }
+        float inv = inversesqrt(subgroupAdd(ss) / float(pc.D) + pc.eps);
+        for (uint i = tid; i < pc.D; i += 64u) s_buf[i] = s_buf[i] * inv * kn.v[i];
+        barrier();
+
+        if (tid < half_rot) {
+            float freq = pow(pc.rope_theta, -2.0 * float(tid) / float(pc.rot_dim));
+            float ang = float(pos) * freq;
+            float c = cos(ang), s = sin(ang);
+            float x0 = s_buf[tid], x1 = s_buf[tid + half_rot];
+            s_buf[tid] = x0 * c - x1 * s;
+            s_buf[tid + half_rot] = x0 * s + x1 * c;
+        }
+        barrier();
+
+        U32Out kc = U32Out(pc.kc_addr + dst_u32_base * 4ul);
+        U32Out vc = U32Out(pc.vc_addr + dst_u32_base * 4ul);
+        uint n_pairs = pc.D >> 1u;
+        for (uint p = tid; p < n_pairs; p += 64u) {
+            uint i0 = p * 2u;
+            kc.v[p] = packHalf2x16(vec2(s_buf[i0], s_buf[i0 + 1u]));
+            vc.v[p] = packHalf2x16(vec2(vin.v[src_base + i0], vin.v[src_base + i0 + 1u]));
+        }
+    } else {
+        uint src_base = b * pc.idx_D;
+        uint64_t dst_u32_base = uint64_t(pos & 511u) * uint64_t(pc.idx_D >> 1u);
+        F32In ik = F32In(pc.idx_k_addr);
+        U32Out rc = U32Out(pc.idx_raw_addr + dst_u32_base * 4ul);
+        uint n_pairs = pc.idx_D >> 1u;
+        for (uint p = tid; p < n_pairs; p += 64u) {
+            uint i0 = p * 2u;
+            rc.v[p] = packHalf2x16(vec2(ik.v[src_base + i0], ik.v[src_base + i0 + 1u]));
+        }
+    }
+}

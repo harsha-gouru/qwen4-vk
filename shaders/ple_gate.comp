@@ -1,0 +1,81 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// Layer-1 Engram PLE gating + pre-conv grouped RMSNorm:
+//   key_n   = grouped_rmsnorm(key, w_nk)     [B, hc, H]
+//   query_n = grouped_rmsnorm(hidden, w_nq)  [B, hc, H]
+//   s = dot(key_n, query_n) / sqrt(H)
+//   gate = sigmoid(sgn(s) * sqrt(max(|s|, 1e-6)))
+//   gated[b, c, i] = value[b, i] * gate
+//   norm_out[b, c, i] = grouped_rmsnorm(gated, w_nc)
+// Dispatch: x = hc, y = B
+layout(push_constant) uniform PC {
+    uint64_t key_addr;
+    uint64_t val_addr;
+    uint64_t hid_addr;
+    uint64_t w_nk_addr;
+    uint64_t w_nq_addr;
+    uint64_t w_nc_addr;
+    uint64_t gated_addr;
+    uint64_t norm_addr;
+    uint H;
+    uint hc;
+    float eps;
+} pc;
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = (b * pc.hc + c) * pc.H;
+    uint wbase = c * pc.H;
+    uint vbase = b * pc.H;
+
+    F32In kin = F32In(pc.key_addr);
+    F32In vin = F32In(pc.val_addr);
+    F32In hin = F32In(pc.hid_addr);
+    F32In wnk = F32In(pc.w_nk_addr);
+    F32In wnq = F32In(pc.w_nq_addr);
+    F32In wnc = F32In(pc.w_nc_addr);
+
+    float sk = 0.0, sq = 0.0;
+    for (uint i = tid; i < pc.H; i += 64u) {
+        float kv = kin.v[base + i];
+        float qv = hin.v[base + i];
+        sk += kv * kv;
+        sq += qv * qv;
+    }
+    float inv_k = inversesqrt(subgroupAdd(sk) / float(pc.H) + pc.eps);
+    float inv_q = inversesqrt(subgroupAdd(sq) / float(pc.H) + pc.eps);
+
+    float dot_kq = 0.0;
+    for (uint i = tid; i < pc.H; i += 64u) {
+        float kn = kin.v[base + i] * inv_k * wnk.v[wbase + i];
+        float qn = hin.v[base + i] * inv_q * wnq.v[wbase + i];
+        dot_kq += kn * qn;
+    }
+    float s = subgroupAdd(dot_kq) * inversesqrt(float(pc.H));
+    float mag = sqrt(max(abs(s), 1e-6));
+    float signed_mag = (s > 0.0) ? mag : ((s < 0.0) ? -mag : 0.0);
+    float gate = 1.0 / (1.0 + exp(-signed_mag));
+
+    float sg = 0.0;
+    F32Out gout = F32Out(pc.gated_addr);
+    for (uint i = tid; i < pc.H; i += 64u) {
+        float gv = vin.v[vbase + i] * gate;
+        gout.v[base + i] = gv;
+        sg += gv * gv;
+    }
+    float inv_g = inversesqrt(subgroupAdd(sg) / float(pc.H) + pc.eps);
+    F32Out nout = F32Out(pc.norm_addr);
+    for (uint i = tid; i < pc.H; i += 64u) {
+        float gv = vin.v[vbase + i] * gate;
+        nout.v[base + i] = gv * inv_g * wnc.v[wbase + i];
+    }
+}

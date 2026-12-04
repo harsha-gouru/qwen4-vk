@@ -1,0 +1,21 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer          F32RW { float v[]; };
+
+// res[i] += gated[i] + conv_out[i]
+layout(push_constant) uniform PC {
+    uint64_t res_addr;
+    uint64_t gated_addr;
+    uint64_t conv_addr;
+    uint N;
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (i >= pc.N) return;
+    F32RW(pc.res_addr).v[i] += F32In(pc.gated_addr).v[i] + F32In(pc.conv_addr).v[i];
+}

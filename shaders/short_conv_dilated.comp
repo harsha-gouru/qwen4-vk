@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer           F32RW  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// Causal depthwise conv1d + SiLU with optional per-step rollback ring snapshot (ring_stride > 0).
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t state_addr;
+    uint64_t out_addr;
+    uint64_t ring_base_addr; // 0 if disabled; else writes post-step-b state to ring_base_addr + b * ring_stride
+    uint64_t ring_stride;
+    uint C;
+    uint B;
+    uint K;
+    uint dil;
+} pc;
+
+void main() {
+    uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (c >= pc.C) return;
+
+    uint hist = (pc.K - 1u) * pc.dil;
+    uint sbase = c * hist;
+    uint wbase = c * pc.K;
+    F32In xin = F32In(pc.x_addr);
+    F32In win = F32In(pc.w_addr);
+    F32RW st  = F32RW(pc.state_addr);
+    F32Out yout = F32Out(pc.out_addr);
+
+    float h[12];
+    for (uint s = 0u; s < hist; ++s) h[s] = st.v[sbase + s];
+
+    float w0 = win.v[wbase + 0u];
+    float w1 = win.v[wbase + 1u];
+    float w2 = win.v[wbase + 2u];
+    float w3 = win.v[wbase + 3u];
+
+    for (uint b = 0u; b < pc.B; ++b) {
+        float cur = xin.v[b * pc.C + c];
+        float acc = h[0] * w0 + h[pc.dil] * w1 + h[2u * pc.dil] * w2 + cur * w3;
+        yout.v[b * pc.C + c] = acc / (1.0 + exp(-acc));
+        for (uint s = 0u; s + 1u < hist; ++s) h[s] = h[s + 1u];
+        h[hist - 1u] = cur;
+        if (pc.ring_base_addr != 0ul) {
+            F32Out rst = F32Out(pc.ring_base_addr + uint64_t(b) * pc.ring_stride);
+            for (uint s = 0u; s < hist; ++s) rst.v[sbase + s] = h[s];
+        }
+    }
+
+    for (uint s = 0u; s < hist; ++s) st.v[sbase + s] = h[s];
+}

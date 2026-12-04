@@ -1,0 +1,43 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// Per-head RMSNorm(x, w_f32) * SiLU(z) for GDN output.
+// Dispatch: x = num_v_heads, y = B
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t z_addr;
+    uint64_t w_addr;
+    uint64_t out_addr;
+    uint head_dim;
+    uint num_heads;
+    float eps;
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = (b * pc.num_heads + h) * pc.head_dim;
+    F32In xin = F32In(pc.x_addr);
+    F32In zin = F32In(pc.z_addr);
+    F32In win = F32In(pc.w_addr);
+    F32Out yout = F32Out(pc.out_addr);
+
+    float ss = 0.0;
+    for (uint i = tid; i < pc.head_dim; i += 64u) {
+        float v = xin.v[base + i];
+        ss += v * v;
+    }
+    float inv = inversesqrt(subgroupAdd(ss) / float(pc.head_dim) + pc.eps);
+    for (uint i = tid; i < pc.head_dim; i += 64u) {
+        float z = zin.v[base + i];
+        float silu_z = 1.0 / (1.0 + exp(-z));
+        yout.v[base + i] = xin.v[base + i] * inv * win.v[i] * silu_z;
+    }
+}

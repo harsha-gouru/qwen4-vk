@@ -1,0 +1,46 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Parallel 4-WG (or 16-WG split-K) BF16 matvec for hc_inject [4, 8192].
+// 1 WG of 256 threads (4 Wave64 subgroups) per row c=0..3 -> 8x faster than 1-WG matvec_bf16!
+// Dispatch: x = 4, y = B
+layout(local_size_x = 64, local_size_y = 4) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer UVec4In { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Vec4In  { vec4  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32Out  { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr; // [4, 8192] BF16
+    uint64_t x_addr; // [B, 8192] F32
+    uint64_t y_addr; // [B, 4] F32
+    uint cols;
+} pc;
+
+shared float s_part[4];
+
+vec2 ub2(uint p) { return vec2(uintBitsToFloat((p & 0xFFFFu) << 16), uintBitsToFloat(p & 0xFFFF0000u)); }
+
+void main() {
+    uint c = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.y * 64u + gl_LocalInvocationID.x; // 0..255
+    uint n_v8 = pc.cols >> 3; // 1024 -> only 4 iters/thread!
+    UVec4In wb = UVec4In(pc.w_addr + uint64_t(c) * uint64_t(pc.cols) * 2ul);
+    Vec4In  xb = Vec4In(pc.x_addr + uint64_t(b) * uint64_t(pc.cols) * 4ul);
+
+    float acc = 0.0;
+    for (uint i = lid; i < n_v8; i += 256u) {
+        uvec4 w = wb.v[i];
+        vec4 w0 = vec4(ub2(w.x), ub2(w.y));
+        vec4 w1 = vec4(ub2(w.z), ub2(w.w));
+        acc += dot(w0, xb.v[2u * i]) + dot(w1, xb.v[2u * i + 1u]);
+    }
+    float s = subgroupAdd(acc);
+    if (gl_LocalInvocationID.x == 0u) s_part[gl_LocalInvocationID.y] = s;
+    barrier();
+    if (lid == 0u) {
+        F32Out(pc.y_addr).v[b * 4u + c] = s_part[0] + s_part[1] + s_part[2] + s_part[3];
+    }
+}

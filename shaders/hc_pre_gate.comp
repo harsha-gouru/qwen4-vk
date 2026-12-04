@@ -1,0 +1,43 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer           F32RW  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// mode 0: in-place silu(x * scale) on [B, D] (for lo = silu(down(xn) / hc))
+// mode 1: out[b, i] = (1/hc) * sum_c xn[b, c, i] * sigmoid(gate[b, c, i])
+// Dispatch: x = ceil(D / 64), y = B
+layout(push_constant) uniform PC {
+    uint64_t a_addr;   // mode 0: lo (RW); mode 1: xn (R)
+    uint64_t b_addr;   // mode 1: gate (R)
+    uint64_t out_addr; // mode 1: mixed (W)
+    uint D;
+    uint hc;
+    uint mode;
+    float scale;
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (i >= pc.D) return;
+    if (pc.mode == 0u) {
+        uint idx = b * pc.D + i;
+        float v = F32RW(pc.a_addr).v[idx] * pc.scale;
+        F32RW(pc.a_addr).v[idx] = v / (1.0 + exp(-v));
+    } else {
+        F32In xn = F32In(pc.a_addr);
+        F32In gt = F32In(pc.b_addr);
+        float acc = 0.0;
+        uint bbase = b * pc.hc * pc.D;
+        for (uint c = 0u; c < pc.hc; ++c) {
+            uint idx = bbase + c * pc.D + i;
+            float g = 1.0 / (1.0 + exp(-gt.v[idx]));
+            acc += xn.v[idx] * g;
+        }
+        F32Out(pc.out_addr).v[b * pc.D + i] = acc * pc.scale;
+    }
+}

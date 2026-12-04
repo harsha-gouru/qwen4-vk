@@ -1,0 +1,96 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Optimized fused B>=1 hc_up FP8 matvec + sigmoid gate + mean across hc=4 streams!
+// Each WG (16x4 = 64 threads = 1 Wave64) processes 8 hidden indices (256 WGs instead of 2048 -> 8x less s_lut/s_lo setup!).
+// Zero intra-loop barrier() needed: each lane holds its stream c, and we reduce across the 4 streams with subgroupShuffleXor(acc, 16/32)!
+// Dispatch: x = H / 8 (256), y = B
+layout(local_size_x = 16, local_size_y = 4) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer UVec4In { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer F32In   { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32Out  { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr;   // [hc * H, lr] FP8
+    uint64_t s_addr;   // [hc * H] F32 row scales
+    uint64_t lo_addr;  // [B, lr] F32
+    uint64_t xn_addr;  // [B, hc * H] F32
+    uint64_t out_addr; // [B, H] F32
+    uint H;
+    uint lr;           // 256
+    float inv_hc;      // 0.25
+} pc;
+
+shared float s_lut[256];
+shared float s_lo[256];
+
+float decode_e4m3(uint code) {
+    uint sign = (code & 0x80u) << 24;
+    uint exp  = (code & 0x7Fu) >> 3;
+    uint man  = code & 7u;
+    if (exp != 0u) return uintBitsToFloat(sign | ((exp + 120u) << 23) | (man << 20));
+    float v = float(man) * (1.0 / 512.0);
+    return ((code & 0x80u) != 0u) ? -v : v;
+}
+
+vec4 unpack4(uint p) {
+    return vec4(s_lut[p & 255u], s_lut[(p >> 8) & 255u], s_lut[(p >> 16) & 255u], s_lut[(p >> 24) & 255u]);
+}
+
+void main() {
+    uint b = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x; // 0..63
+    uint lobase = b * pc.lr;
+    F32In loin = F32In(pc.lo_addr);
+    for (uint k = lid; k < 256u; k += 64u) {
+        s_lut[k] = decode_e4m3(k);
+        s_lo[k]  = loin.v[lobase + k];
+    }
+    barrier();
+
+    uint c = gl_LocalInvocationID.y;  // 0..3
+    uint lx = gl_LocalInvocationID.x; // 0..15 (16 * 16 = 256 cols!)
+    uint xb = lx * 16u;
+    // Load s_lo[xb..xb+15] ONCE into registers for all 8 hidden indices!
+    vec4 x0 = vec4(s_lo[xb+0u],  s_lo[xb+1u],  s_lo[xb+2u],  s_lo[xb+3u]);
+    vec4 x1 = vec4(s_lo[xb+4u],  s_lo[xb+5u],  s_lo[xb+6u],  s_lo[xb+7u]);
+    vec4 x2 = vec4(s_lo[xb+8u],  s_lo[xb+9u],  s_lo[xb+10u], s_lo[xb+11u]);
+    vec4 x3 = vec4(s_lo[xb+12u], s_lo[xb+13u], s_lo[xb+14u], s_lo[xb+15u]);
+
+    F32In sin_b = F32In(pc.s_addr);
+    F32In xnin  = F32In(pc.xn_addr);
+    F32Out yout = F32Out(pc.out_addr);
+    uint xn_bbase = b * (4u * pc.H);
+    uint out_bbase = b * pc.H;
+
+    uint i_base = gl_WorkGroupID.x * 8u;
+    for (uint u = 0u; u < 8u; ++u) {
+        uint i = i_base + u;
+        uint r = c * pc.H + i;
+        UVec4In wbuf = UVec4In(pc.w_addr + uint64_t(r) * uint64_t(pc.lr));
+        uvec4 w = wbuf.v[lx];
+        float acc = dot(unpack4(w.x), x0) + dot(unpack4(w.y), x1)
+                  + dot(unpack4(w.z), x2) + dot(unpack4(w.w), x3);
+        // Reduce across 16 lanes in row c
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+
+        float val = 0.0;
+        if (lx == 0u) {
+            float g = acc * sin_b.v[r];
+            float sig = 1.0 / (1.0 + exp(-g));
+            val = xnin.v[xn_bbase + r] * sig;
+        }
+        // Reduce across the 4 streams c=0..3 (lanes 0, 16, 32, 48 in the same Wave64!) — ZERO barriers!
+        val += subgroupShuffleXor(val, 16u);
+        val += subgroupShuffleXor(val, 32u);
+        if (lid == 0u) {
+            yout.v[out_bbase + i] = val * pc.inv_hc;
+        }
+    }
+}

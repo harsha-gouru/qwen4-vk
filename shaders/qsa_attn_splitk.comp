@@ -1,0 +1,88 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer U32In  { uint  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// Split-K B=1 QSA Attention (n_splits=8 -> 16*8 = 128 WGs across 64 CUs!).
+// Dispatch: x = n_q (16), y = n_splits (8)
+layout(push_constant) uniform PC {
+    uint64_t q_addr;         // [n_q, 256] F32
+    uint64_t kc_addr;        // [max_ctx, n_kv, 256] FP16
+    uint64_t vc_addr;        // [max_ctx, n_kv, 256] FP16
+    uint64_t sel_pools_addr; // [512] uint32
+    uint64_t part_acc_addr;  // [n_q, n_splits, 256] F32
+    uint64_t part_ml_addr;   // [n_q, n_splits, 2] F32 (m, l)
+    uint pos0;
+    uint n_q;
+    uint n_kv;
+    uint n_sel_pools;        // 512
+    uint n_splits;           // 8
+    float scale;             // 0.0625
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint sp = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint h_kv = h / (pc.n_q / pc.n_kv);
+    uint seq_len = pc.pos0 + 1u;
+    uint n_pool = seq_len >> 2u;
+    bool use_sparse = (n_pool > pc.n_sel_pools) && (pc.sel_pools_addr != 0ul);
+    uint tail_start = n_pool << 2u;
+    uint tail_len = seq_len - tail_start;
+    uint total_steps = use_sparse ? (pc.n_sel_pools * 4u + tail_len) : seq_len;
+
+    uint chunk = (total_steps + pc.n_splits - 1u) / pc.n_splits;
+    uint s_beg = sp * chunk;
+    uint s_end = min(total_steps, s_beg + chunk);
+
+    F32In qin = F32In(pc.q_addr);
+    uint qbase = h * 256u + tid * 4u;
+    vec4 qv = vec4(qin.v[qbase], qin.v[qbase + 1u], qin.v[qbase + 2u], qin.v[qbase + 3u]);
+
+    float m_i = -3.4e38;
+    float l_i = 0.0;
+    vec4 acc = vec4(0.0);
+    U32In sel_in = U32In(pc.sel_pools_addr);
+
+    for (uint s = s_beg; s < s_end; ++s) {
+        uint t;
+        if (!use_sparse) {
+            t = s;
+        } else if (s < pc.n_sel_pools * 4u) {
+            t = (sel_in.v[s >> 2u] << 2u) + (s & 3u);
+        } else {
+            t = tail_start + (s - pc.n_sel_pools * 4u);
+        }
+        uint64_t kv_u32_off = (uint64_t(t) * uint64_t(pc.n_kv) + uint64_t(h_kv)) * 128ul + uint64_t(tid * 2u);
+        U32In kp = U32In(pc.kc_addr + kv_u32_off * 4ul);
+        U32In vp = U32In(pc.vc_addr + kv_u32_off * 4ul);
+        vec4 kv = vec4(unpackHalf2x16(kp.v[0]), unpackHalf2x16(kp.v[1]));
+        float dot_qk = subgroupAdd(dot(qv, kv)) * pc.scale;
+        float m_new = max(m_i, dot_qk);
+        float alpha = exp(m_i - m_new);
+        float p = exp(dot_qk - m_new);
+        vec4 vv = vec4(unpackHalf2x16(vp.v[0]), unpackHalf2x16(vp.v[1]));
+        acc = acc * alpha + vv * p;
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+    }
+
+    uint obase = (h * pc.n_splits + sp) * 256u + tid * 4u;
+    F32Out pa = F32Out(pc.part_acc_addr);
+    pa.v[obase + 0u] = acc.x;
+    pa.v[obase + 1u] = acc.y;
+    pa.v[obase + 2u] = acc.z;
+    pa.v[obase + 3u] = acc.w;
+    if (tid == 0u) {
+        uint ml_idx = (h * pc.n_splits + sp) * 2u;
+        F32Out pml = F32Out(pc.part_ml_addr);
+        pml.v[ml_idx + 0u] = m_i;
+        pml.v[ml_idx + 1u] = l_i;
+    }
+}

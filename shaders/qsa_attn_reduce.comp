@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// Reduce n_splits partial (m, l, acc) + multiply by sigmoid(gate).
+// Dispatch: x = n_q (16)
+layout(push_constant) uniform PC {
+    uint64_t part_acc_addr; // [n_q, n_splits, 256]
+    uint64_t part_ml_addr;  // [n_q, n_splits, 2]
+    uint64_t gate_addr;     // [n_q, 256]
+    uint64_t out_addr;      // [n_q, 256]
+    uint n_splits;
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    F32In pml = F32In(pc.part_ml_addr);
+    F32In pa  = F32In(pc.part_acc_addr);
+
+    float m_max = -3.4e38;
+    for (uint sp = 0u; sp < pc.n_splits; ++sp) {
+        float ms = pml.v[(h * pc.n_splits + sp) * 2u];
+        m_max = max(m_max, ms);
+    }
+
+    vec4 acc = vec4(0.0);
+    float l_sum = 0.0;
+    for (uint sp = 0u; sp < pc.n_splits; ++sp) {
+        uint ml_idx = (h * pc.n_splits + sp) * 2u;
+        float ms = pml.v[ml_idx];
+        float ls = pml.v[ml_idx + 1u];
+        if (ls > 0.0) {
+            float w = exp(ms - m_max);
+            uint abase = (h * pc.n_splits + sp) * 256u + tid * 4u;
+            vec4 av = vec4(pa.v[abase], pa.v[abase + 1u], pa.v[abase + 2u], pa.v[abase + 3u]);
+            acc += av * w;
+            l_sum += ls * w;
+        }
+    }
+
+    vec4 out_v = acc * (1.0 / max(l_sum, 1e-12));
+    uint qbase = h * 256u + tid * 4u;
+    F32In gin = F32In(pc.gate_addr);
+    vec4 gv = vec4(gin.v[qbase], gin.v[qbase + 1u], gin.v[qbase + 2u], gin.v[qbase + 3u]);
+    out_v *= vec4(1.0) / (vec4(1.0) + exp(-gv));
+
+    F32Out yout = F32Out(pc.out_addr);
+    yout.v[qbase + 0u] = out_v.x;
+    yout.v[qbase + 1u] = out_v.y;
+    yout.v[qbase + 2u] = out_v.z;
+    yout.v[qbase + 3u] = out_v.w;
+}
