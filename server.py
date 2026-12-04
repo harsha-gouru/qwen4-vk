@@ -292,7 +292,13 @@ def make_handler(engine: EngineClient, model_name: str):
                     created = int(time.time())
                     think_open_id = engine.tok.token_to_id("<think>")
                     think_close_id = engine.tok.token_to_id("</think>")
+                    tool_open_id = engine.tok.token_to_id("<tool_call>")
+                    tool_close_id = engine.tok.token_to_id("</tool_call>")
                     in_think = False
+                    in_tool = False
+                    tool_ids = []
+                    tool_idx = 0
+                    emitted_tool_calls = False
                     acc_ids = []
                     prev_text = ""
                     final_meta = None
@@ -304,6 +310,34 @@ def make_handler(engine: EngineClient, model_name: str):
                                 in_think = True; acc_ids.clear(); prev_text = ""; continue
                             if val == think_close_id:
                                 in_think = False; acc_ids.clear(); prev_text = ""; continue
+                            if tool_open_id is not None and val == tool_open_id:
+                                in_tool = True; tool_ids = [val]; acc_ids.clear(); prev_text = ""; continue
+                            if in_tool:
+                                tool_ids.append(val)
+                                if tool_close_id is not None and val == tool_close_id:
+                                    in_tool = False
+                                    parsed_tc = engine.parse_assistant(tool_ids).get("tool_calls") or []
+                                    for tc in parsed_tc:
+                                        fn = tc.get("function") or tc
+                                        args = fn.get("arguments", "{}")
+                                        if not isinstance(args, str):
+                                            args = json.dumps(args, ensure_ascii=False)
+                                        tc_delta = {
+                                            "index": tool_idx,
+                                            "id": tc.get("id") or f"call_{cid}_{tool_idx}",
+                                            "type": "function",
+                                            "function": {"name": fn.get("name", ""), "arguments": args},
+                                        }
+                                        chunk = {
+                                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
+                                            "choices": [{"index": 0, "delta": {"tool_calls": [tc_delta]}, "finish_reason": None}],
+                                        }
+                                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                                        self.wfile.flush()
+                                        tool_idx += 1
+                                        emitted_tool_calls = True
+                                    tool_ids = []
+                                continue
                             acc_ids.append(val)
                             cur_text = engine.tok.decode(acc_ids, skip_special_tokens=True)
                             if cur_text.endswith("\ufffd"):
@@ -321,7 +355,7 @@ def make_handler(engine: EngineClient, model_name: str):
                         else:
                             final_meta = val
                     gen_ids = (final_meta or {}).get("generated", [])
-                    finish = "stop" if (gen_ids and gen_ids[-1] in engine.stop_ids) else "length"
+                    finish = "tool_calls" if emitted_tool_calls else ("stop" if (gen_ids and gen_ids[-1] in engine.stop_ids) else "length")
                     p_ms = (final_meta or {}).get("prefill_ms", 0.0)
                     p_tps = round(len(ids) / (p_ms / 1000.0), 1) if p_ms > 0 else 0.0
                     end_chunk = {
@@ -346,7 +380,18 @@ def make_handler(engine: EngineClient, model_name: str):
                 if parsed_out["reasoning_content"]:
                     msg["reasoning_content"] = parsed_out["reasoning_content"]
                 if parsed_out["tool_calls"]:
-                    msg["tool_calls"] = parsed_out["tool_calls"]
+                    norm_tcs = []
+                    for ti, tc in enumerate(parsed_out["tool_calls"]):
+                        fn = tc.get("function") or tc
+                        args = fn.get("arguments", "{}")
+                        if not isinstance(args, str):
+                            args = json.dumps(args, ensure_ascii=False)
+                        norm_tcs.append({
+                            "id": tc.get("id") or f"call_{int(time.time())}_{ti}",
+                            "type": "function",
+                            "function": {"name": fn.get("name", ""), "arguments": args},
+                        })
+                    msg["tool_calls"] = norm_tcs
                     finish = "tool_calls"
                 self._send_json(200, {
                     "id": f"chatcmpl-{int(time.time())}",
