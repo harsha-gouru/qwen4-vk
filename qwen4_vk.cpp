@@ -581,7 +581,7 @@ struct Qwen4Engine {
     std::vector<uint64_t> ple_mults;
     std::vector<uint32_t> ple_offsets, ple_vocabs;
 
-    uint32_t max_ctx = 262144;
+    uint32_t max_ctx = 524288;
     uint32_t max_pools = 65536;
     uint32_t n_gdn = 0, n_qsa = 0;
 
@@ -820,7 +820,7 @@ struct Qwen4Engine {
         qsa_caches.resize(n_qsa);
         for (uint32_t q = 0; q < n_qsa; ++q) {
             QsaCacheLayer& qc = qsa_caches[q];
-            qc.k_bytes = (uint64_t)max_ctx * n_kv * head_dim * 2ull;
+            qc.k_bytes = (uint64_t)max_ctx * n_kv * head_dim * 1ull;
             qc.v_bytes = qc.k_bytes;
             qc.idx_raw_bytes  = 512ull * idx_D * 2ull;
             qc.idx_pool_bytes = (uint64_t)max_pools * idx_D * 2ull;
@@ -1101,7 +1101,7 @@ struct Qwen4Engine {
                     mtp_layer.w2_q = ma("w2_q"); mtp_layer.w2_s = ma("w2_s"); mtp_layer.w2_o = ma("w2_o");
 
                     // Allocate MTP QSA KV cache
-                    mtp_cache.k_bytes = (uint64_t)max_ctx * n_kv * head_dim * 2ull;
+                    mtp_cache.k_bytes = (uint64_t)max_ctx * n_kv * head_dim * 1ull;
                     mtp_cache.v_bytes = mtp_cache.k_bytes;
                     mtp_cache.idx_raw_bytes  = 512ull * idx_D * 2ull;
                     mtp_cache.idx_pool_bytes = (uint64_t)max_pools * idx_D * 2ull;
@@ -1867,7 +1867,7 @@ struct Qwen4Engine {
         dump_gpu(state_buf, 0, state_buf.size);
 
         // Save active prefix of each QSA cache
-        uint64_t kv_active = (uint64_t)n_tok * n_kv * head_dim * 2ull;
+        uint64_t kv_active = (uint64_t)n_tok * n_kv * head_dim * 1ull;
         uint64_t ir_active = 512ull * idx_D * 2ull;
         uint64_t ip_active = (uint64_t)(n_tok / 4u) * idx_D * 2ull;
         for (uint32_t q = 0; q < n_qsa; ++q) {
@@ -1903,7 +1903,7 @@ struct Qwen4Engine {
         };
         load_gpu(state_buf, 0, state_buf.size);
 
-        uint64_t kv_active = (uint64_t)n_tok * n_kv * head_dim * 2ull;
+        uint64_t kv_active = (uint64_t)n_tok * n_kv * head_dim * 1ull;
         uint64_t ir_active = 512ull * idx_D * 2ull;
         uint64_t ip_active = (uint64_t)(n_tok / 4u) * idx_D * 2ull;
         for (uint32_t q = 0; q < n_qsa; ++q) {
@@ -1919,7 +1919,7 @@ struct Qwen4Engine {
 
 int main(int argc, char** argv) {
     std::string model_dir, shader_dir = "./shaders", dump_logits_path;
-    uint32_t max_ctx = 262144, spec_k_cli = 4;
+    uint32_t max_ctx = 524288, spec_k_cli = 4;
     std::string spec_type_cli = "auto";
     bool serve_stdio = false;
     std::vector<uint32_t> cli_tokens;

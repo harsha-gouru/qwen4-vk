@@ -8,12 +8,11 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F3
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer U32In  { uint  v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
 
-// Split-K B=1 QSA Attention (n_splits=8 -> 16*8 = 128 WGs across 64 CUs!).
-// Dispatch: x = n_q (16), y = n_splits (8)
+// Split-K B=1 QSA Attention with FP8 E4M3 KV cache (n_splits=8 -> 128 WGs).
 layout(push_constant) uniform PC {
     uint64_t q_addr;         // [n_q, 256] F32
-    uint64_t kc_addr;        // [max_ctx, n_kv, 256] FP16
-    uint64_t vc_addr;        // [max_ctx, n_kv, 256] FP16
+    uint64_t kc_addr;        // [max_ctx, n_kv, 256] FP8 E4M3
+    uint64_t vc_addr;        // [max_ctx, n_kv, 256] FP8 E4M3
     uint64_t sel_pools_addr; // [512] uint32
     uint64_t part_acc_addr;  // [n_q, n_splits, 256] F32
     uint64_t part_ml_addr;   // [n_q, n_splits, 2] F32 (m, l)
@@ -25,10 +24,29 @@ layout(push_constant) uniform PC {
     float scale;             // 0.0625
 } pc;
 
+shared float s_lut[256];
+
+float decode_e4m3(uint code) {
+    uint sign = (code & 0x80u) << 24;
+    uint exp  = (code & 0x7Fu) >> 3;
+    uint man  = code & 7u;
+    if (exp != 0u) return uintBitsToFloat(sign | ((exp + 120u) << 23) | (man << 20));
+    float v = float(man) * (1.0 / 512.0);
+    return ((code & 0x80u) != 0u) ? -v : v;
+}
+
+vec4 unpack4(uint p) {
+    return vec4(s_lut[p & 255u], s_lut[(p >> 8) & 255u], s_lut[(p >> 16) & 255u], s_lut[(p >> 24) & 255u]);
+}
+
 void main() {
     uint h = gl_WorkGroupID.x;
     uint sp = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
+
+    for (uint i = tid; i < 256u; i += 64u) s_lut[i] = decode_e4m3(i);
+    barrier();
+
     uint h_kv = h / (pc.n_q / pc.n_kv);
     uint seq_len = pc.pos0 + 1u;
     uint n_pool = seq_len >> 2u;
@@ -59,15 +77,15 @@ void main() {
         } else {
             t = tail_start + (s - pc.n_sel_pools * 4u);
         }
-        uint64_t kv_u32_off = (uint64_t(t) * uint64_t(pc.n_kv) + uint64_t(h_kv)) * 128ul + uint64_t(tid * 2u);
-        U32In kp = U32In(pc.kc_addr + kv_u32_off * 4ul);
-        U32In vp = U32In(pc.vc_addr + kv_u32_off * 4ul);
-        vec4 kv = vec4(unpackHalf2x16(kp.v[0]), unpackHalf2x16(kp.v[1]));
+        uint64_t kv_u32_off = (uint64_t(t) * uint64_t(pc.n_kv) + uint64_t(h_kv)) * 64ul + uint64_t(tid);
+        uint pk = U32In(pc.kc_addr + kv_u32_off * 4ul).v[0];
+        uint pv = U32In(pc.vc_addr + kv_u32_off * 4ul).v[0];
+        vec4 kv = unpack4(pk);
         float dot_qk = subgroupAdd(dot(qv, kv)) * pc.scale;
         float m_new = max(m_i, dot_qk);
         float alpha = exp(m_i - m_new);
         float p = exp(dot_qk - m_new);
-        vec4 vv = vec4(unpackHalf2x16(vp.v[0]), unpackHalf2x16(vp.v[1]));
+        vec4 vv = unpack4(pv);
         acc = acc * alpha + vv * p;
         l_i = l_i * alpha + p;
         m_i = m_new;

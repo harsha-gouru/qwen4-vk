@@ -420,7 +420,7 @@ def main():
     ap.add_argument("--slot-save-path", default="/dev/shm/r9700-kv")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18081)
-    ap.add_argument("--max-ctx", type=int, default=262144)
+    ap.add_argument("--max-ctx", type=int, default=524288)
     ap.add_argument("--model-name", default="Qwen4-35B-A3B")
     args = ap.parse_args()
 
