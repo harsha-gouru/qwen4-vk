@@ -139,6 +139,23 @@ class EngineClient:
         })
 
     def encode_chat(self, messages: list[dict], tools=None, reasoning_effort: str = "high") -> list[int]:
+        clean_msgs = []
+        for m in messages:
+            cm = dict(m)
+            c = cm.get("content")
+            if isinstance(c, list):
+                parts = []
+                for item in c:
+                    if isinstance(item, dict):
+                        if item.get("type") == "text":
+                            parts.append(item.get("text", ""))
+                        elif item.get("type") in ("image_url", "image"):
+                            parts.append("[image omitted: text-only engine]")
+                    elif isinstance(item, str):
+                        parts.append(item)
+                cm["content"] = "\n".join(p for p in parts if p)
+            clean_msgs.append(cm)
+        messages = clean_msgs
         if self.enc is not None:
             try:
                 return self.enc.render_tokens(
@@ -302,8 +319,20 @@ def make_handler(engine: EngineClient, model_name: str):
                     acc_ids = []
                     prev_text = ""
                     final_meta = None
+                    client_gone = False
+                    def _sse_send(payload: bytes):
+                        nonlocal client_gone
+                        if client_gone:
+                            return
+                        try:
+                            self.wfile.write(payload)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            client_gone = True
                     for kind, val in engine.generate_stream(ids, max_tokens, temperature, top_p, top_k, presence_penalty, seed):
                         if kind == "token":
+                            if client_gone:
+                                continue
                             if val in engine.stop_ids:
                                 continue
                             if val == think_open_id:
@@ -332,8 +361,7 @@ def make_handler(engine: EngineClient, model_name: str):
                                             "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
                                             "choices": [{"index": 0, "delta": {"tool_calls": [tc_delta]}, "finish_reason": None}],
                                         }
-                                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                                        self.wfile.flush()
+                                        _sse_send(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
                                         tool_idx += 1
                                         emitted_tool_calls = True
                                     tool_ids = []
@@ -350,8 +378,7 @@ def make_handler(engine: EngineClient, model_name: str):
                                     "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
                                     "choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}],
                                 }
-                                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                                self.wfile.flush()
+                                _sse_send(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
                         else:
                             final_meta = val
                     gen_ids = (final_meta or {}).get("generated", [])
@@ -368,8 +395,7 @@ def make_handler(engine: EngineClient, model_name: str):
                             "cached_tokens": (final_meta or {}).get("cached_tokens", 0),
                         },
                     }
-                    self.wfile.write(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
-                    self.wfile.flush()
+                    _sse_send(f"data: {json.dumps(end_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                     return
                 meta = engine.generate_ids(ids, max_tokens, temperature, top_p, top_k, presence_penalty, seed)
                 gen_ids = meta["generated"]
