@@ -294,7 +294,7 @@ def make_handler(engine: EngineClient, model_name: str):
                     think_close_id = engine.tok.token_to_id("</think>")
                     tool_open_id = engine.tok.token_to_id("<tool_call>")
                     tool_close_id = engine.tok.token_to_id("</tool_call>")
-                    in_think = False
+                    in_think = (think_open_id is not None and think_open_id in ids[-4:] and think_close_id not in ids[-4:])
                     in_tool = False
                     tool_ids = []
                     tool_idx = 0
