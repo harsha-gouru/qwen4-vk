@@ -1,0 +1,78 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out { uint  v[]; };
+
+// Stage 1: 256 WGs per row, each WG finds top-16 over its slice of V=248320 (~970 elements).
+// Dispatch (256, B, 1). Writes [B, 256, 16] vals and ids.
+layout(push_constant) uniform PC {
+    uint64_t logits_addr;
+    uint64_t out_v_addr;
+    uint64_t out_i_addr;
+    uint V;
+    uint B;
+} pc;
+
+shared float s_v[64];
+shared uint  s_i[64];
+
+void main() {
+    uint wg  = gl_WorkGroupID.x; // 0..255
+    uint row = gl_WorkGroupID.y; // 0..B-1
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.B) return;
+
+    F32In L = F32In(pc.logits_addr);
+    uint row_base = row * pc.V;
+
+    // Each thread tracks its own local top-16? Even simpler:
+    // 16 rounds of subgroup max over this WG slice (~970/64 = 16 elements per thread!).
+    // Load up to 16 elements into registers per thread!
+    float rv[16];
+    uint  ri[16];
+    uint stride = 256u * 64u; // 16384
+    uint n_el = 0u;
+    for (uint idx = wg * 64u + tid; idx < pc.V && n_el < 16u; idx += stride) {
+        rv[n_el] = L.v[row_base + idx];
+        ri[n_el] = idx;
+        n_el++;
+    }
+    for (uint k = n_el; k < 16u; ++k) {
+        rv[k] = -1e30;
+        ri[k] = 0xFFFFFFFFu;
+    }
+
+    F32Out OV = F32Out(pc.out_v_addr);
+    U32Out OI = U32Out(pc.out_i_addr);
+    uint out_base = (row * 256u + wg) * 16u;
+
+    for (uint k = 0u; k < 16u; ++k) {
+        // Thread local max
+        float bv = -1e30;
+        uint  bi = 0xFFFFFFFFu;
+        uint  bk = 0u;
+        for (uint j = 0u; j < 16u; ++j) {
+            if (rv[j] > bv || (rv[j] == bv && ri[j] < bi)) {
+                bv = rv[j];
+                bi = ri[j];
+                bk = j;
+            }
+        }
+        float gmax = subgroupMax(bv);
+        uint cand_id = (bv == gmax) ? bi : 0xFFFFFFFFu;
+        uint win_id = subgroupMin(cand_id);
+        if (tid == 0u) {
+            OV.v[out_base + k] = gmax;
+            OI.v[out_base + k] = win_id;
+        }
+        if (bi == win_id) {
+            rv[bk] = -1e30;
+            ri[bk] = 0xFFFFFFFFu;
+        }
+    }
+}

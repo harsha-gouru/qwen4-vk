@@ -20,9 +20,10 @@ shared uint  si[256];
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint gid = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
     uint stride = gl_NumWorkGroups.x * 256u;
 
-    F32In src = F32In(pc.logits_addr);
+    F32In src = F32In(pc.logits_addr + uint64_t(row) * uint64_t(pc.n) * 4ul);
     float best_v = -3.4e38;
     uint  best_i = 0u;
     for (uint i = gid; i < pc.n; i += stride) {
@@ -44,7 +45,8 @@ void main() {
         barrier();
     }
     if (tid == 0u) {
-        F32Out(pc.part_val_addr).v[gl_WorkGroupID.x] = sv[0];
-        U32Out(pc.part_idx_addr).v[gl_WorkGroupID.x] = si[0];
+        uint out_i = row * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        F32Out(pc.part_val_addr).v[out_i] = sv[0];
+        U32Out(pc.part_idx_addr).v[out_i] = si[0];
     }
 }

@@ -1,31 +1,31 @@
 [
   {
-    "engine": "qwen4-vk (NVFP4 MoE + FP8 dense + MTP K=3, ctx=262144)",
-    "load_s": 5.19,
-    "vram_gib": 26.98,
+    "engine": "qwen4-vk (NVFP4 MoE + FP8 dense + DFlash2 K=4, ctx=262144)",
+    "load_s": 2.71,
+    "vram_gib": 26.52,
     "runs": {
       "code_47": {
         "prompt_tokens": 47,
         "completion_tokens": 160,
-        "prefill_tps": 304.2,
-        "decode_tps": 98.4,
-        "wall_s": 1.79,
+        "prefill_tps": 411.9,
+        "decode_tps": 147.4,
+        "wall_s": 1.2,
         "content_preview": "# Fibonacci with Dynamic Programming\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute"
       },
       "needle_5.6k": {
         "prompt_tokens": 5662,
         "completion_tokens": 12,
-        "prefill_tps": 1405.3,
-        "decode_tps": 90.8,
-        "wall_s": 4.18,
+        "prefill_tps": 1460.4,
+        "decode_tps": 94.5,
+        "wall_s": 4.01,
         "content_preview": "COBALT-FALCON-9472"
       },
       "needle_16k": {
         "prompt_tokens": 16064,
         "completion_tokens": 13,
-        "prefill_tps": 1475.2,
-        "decode_tps": 88.7,
-        "wall_s": 11.06,
+        "prefill_tps": 1468.9,
+        "decode_tps": 96.4,
+        "wall_s": 11.1,
         "content_preview": "TITANIUM-HAWK-3141"
       }
     }

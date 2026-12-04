@@ -1,0 +1,37 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t w_addr;
+    uint64_t y_addr;
+    uint H;
+    uint B;
+    float eps;
+} pc;
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.B) return;
+    uint tid = gl_LocalInvocationID.x;
+    F32In X = F32In(pc.x_addr);
+    F32In W = F32In(pc.w_addr);
+    F32Out Y = F32Out(pc.y_addr);
+    uint base = t * pc.H;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.H; i += 64u) {
+        float v = X.v[base + i];
+        ss += v * v;
+    }
+    ss = subgroupAdd(ss);
+    float inv = inversesqrt(ss / float(pc.H) + pc.eps);
+    for (uint i = tid; i < pc.H; i += 64u) {
+        Y.v[base + i] = X.v[base + i] * inv * W.v[i];
+    }
+}

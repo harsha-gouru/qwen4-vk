@@ -1,0 +1,109 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out { float16_t v[]; };
+
+// Full NeoX RoPE (head_dim=128, rot_dim=128, theta=1e7) + plain RMSNorm (eps=1e-6).
+// mode 0 (ctx KV store):
+//   in_addr  = [B, 512] (K: 2*128, V: 2*128)
+//   out_k    = dflash_kv_k layer base (FP16 [W, 2, 128], ring slot = (pos0+t) & (W-1))
+//   out_v    = dflash_kv_v layer base (FP16 [W, 2, 128])
+//   dispatch (2, B, 1) -> 1 WG per KV head per token (64 threads = 2 dims/thread, pair (i, i+64))
+// mode 1 (block QKV prep):
+//   in_addr  = [B, 2560] (Q: 16*128, K: 2*128, V: 2*128)
+//   out_q    = [B, 16, 128] F32
+//   out_k    = [B, 2, 128]  F32
+//   out_v    = [B, 2, 128]  F32
+//   dispatch (18, B, 1) -> h in 0..15 for Q, h in 16..17 for K & V
+layout(push_constant) uniform PC {
+    uint64_t in_addr;
+    uint64_t qn_addr;
+    uint64_t kn_addr;
+    uint64_t out_q;
+    uint64_t out_k;
+    uint64_t out_v;
+    uint pos0;
+    uint B;
+    uint W_mask;   // 2047
+    uint mode;     // 0 = ctx KV FP16 ring, 1 = block QKV F32
+    float eps;
+    float rope_theta;
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x; // 0..63, handles pair (tid, tid+64)
+    if (t >= pc.B) return;
+
+    F32In IN = F32In(pc.in_addr);
+    float pos = float(pc.pos0 + t);
+    float freq = pow(pc.rope_theta, -float(2u * tid) / 128.0);
+    float ang = pos * freq;
+    float c = cos(ang);
+    float s = sin(ang);
+
+    if (pc.mode == 0u) {
+        // ctx KV store: h in 0..1
+        F32In KN = F32In(pc.kn_addr);
+        uint k_off = t * 512u + h * 128u;
+        uint v_off = t * 512u + 256u + h * 128u;
+        float k0 = IN.v[k_off + tid];
+        float k1 = IN.v[k_off + tid + 64u];
+        float ss = subgroupAdd(k0 * k0 + k1 * k1);
+        float inv = inversesqrt(ss / 128.0 + pc.eps);
+        k0 = k0 * inv * KN.v[tid];
+        k1 = k1 * inv * KN.v[tid + 64u];
+        float rk0 = k0 * c - k1 * s;
+        float rk1 = k1 * c + k0 * s;
+
+        uint slot = (pc.pos0 + t) & pc.W_mask;
+        uint dst = slot * 256u + h * 128u;
+        F16Out OK = F16Out(pc.out_k);
+        F16Out OV = F16Out(pc.out_v);
+        OK.v[dst + tid]       = float16_t(rk0);
+        OK.v[dst + tid + 64u] = float16_t(rk1);
+        OV.v[dst + tid]       = float16_t(IN.v[v_off + tid]);
+        OV.v[dst + tid + 64u] = float16_t(IN.v[v_off + tid + 64u]);
+    } else {
+        // block QKV prep: h in 0..15 -> Q, h in 16..17 -> K & V
+        if (h < 16u) {
+            F32In QN = F32In(pc.qn_addr);
+            uint q_off = t * 2560u + h * 128u;
+            float q0 = IN.v[q_off + tid];
+            float q1 = IN.v[q_off + tid + 64u];
+            float ss = subgroupAdd(q0 * q0 + q1 * q1);
+            float inv = inversesqrt(ss / 128.0 + pc.eps);
+            q0 = q0 * inv * QN.v[tid];
+            q1 = q1 * inv * QN.v[tid + 64u];
+            F32Out OQ = F32Out(pc.out_q);
+            uint dst = t * 2048u + h * 128u;
+            OQ.v[dst + tid]       = q0 * c - q1 * s;
+            OQ.v[dst + tid + 64u] = q1 * c + q0 * s;
+        } else {
+            uint kvh = h - 16u;
+            F32In KN = F32In(pc.kn_addr);
+            uint k_off = t * 2560u + 2048u + kvh * 128u;
+            uint v_off = t * 2560u + 2304u + kvh * 128u;
+            float k0 = IN.v[k_off + tid];
+            float k1 = IN.v[k_off + tid + 64u];
+            float ss = subgroupAdd(k0 * k0 + k1 * k1);
+            float inv = inversesqrt(ss / 128.0 + pc.eps);
+            k0 = k0 * inv * KN.v[tid];
+            k1 = k1 * inv * KN.v[tid + 64u];
+            F32Out OK = F32Out(pc.out_k);
+            F32Out OV = F32Out(pc.out_v);
+            uint dst = t * 256u + kvh * 128u;
+            OK.v[dst + tid]       = k0 * c - k1 * s;
+            OK.v[dst + tid + 64u] = k1 * c + k0 * s;
+            OV.v[dst + tid]       = IN.v[v_off + tid];
+            OV.v[dst + tid + 64u] = IN.v[v_off + tid + 64u];
+        }
+    }
+}

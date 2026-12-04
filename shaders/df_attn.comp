@@ -1,0 +1,92 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly  buffer F16In  { float16_t v[]; };
+
+// Causal sliding-window GQA for DFlash2 block_size=8 (16 Q, 2 KV, hd=128, W=2048).
+// Dispatch (16, B, 1), local_size_x=64 (1 wavefront, 2 dims per lane: tid and tid+64).
+layout(push_constant) uniform PC {
+    uint64_t q_addr;       // [B, 16, 128] F32
+    uint64_t kb_addr;      // [B, 2, 128]  F32 (current block K)
+    uint64_t vb_addr;      // [B, 2, 128]  F32 (current block V)
+    uint64_t kc_addr;      // [W, 2, 128]  F16 (cached ctx K ring)
+    uint64_t vc_addr;      // [W, 2, 128]  F16 (cached ctx V ring)
+    uint64_t o_addr;       // [B, 16, 128] F32
+    uint anchor_pos;       // number of cached ctx tokens (positions 0..anchor_pos-1)
+    uint B;                // block_size (8)
+    uint W;                // sliding_window (2048)
+    float scale;           // 1/sqrt(128)
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (t >= pc.B) return;
+
+    uint kvh = h >> 3; // 16 Q / 2 KV = 8 Q per KV
+    F32In Q  = F32In(pc.q_addr);
+    F32In KB = F32In(pc.kb_addr);
+    F32In VB = F32In(pc.vb_addr);
+    F16In KC = F16In(pc.kc_addr);
+    F16In VC = F16In(pc.vc_addr);
+    F32Out O = F32Out(pc.o_addr);
+
+    uint q_off = t * 2048u + h * 128u;
+    float q0 = Q.v[q_off + tid];
+    float q1 = Q.v[q_off + tid + 64u];
+
+    float m = -1e30;
+    float l = 0.0;
+    float o0 = 0.0;
+    float o1 = 0.0;
+
+    uint p_q = pc.anchor_pos + t;
+    uint p_start = (p_q >= pc.W) ? (p_q - pc.W + 1u) : 0u;
+    uint W_mask = pc.W - 1u;
+
+    // 1. Attend to cached target-context KV [p_start .. anchor_pos - 1]
+    for (uint p = p_start; p < pc.anchor_pos; ++p) {
+        uint slot = p & W_mask;
+        uint off = slot * 256u + kvh * 128u;
+        float k0 = float(KC.v[off + tid]);
+        float k1 = float(KC.v[off + tid + 64u]);
+        float s = subgroupAdd(q0 * k0 + q1 * k1) * pc.scale;
+        float mn = max(m, s);
+        float alpha = exp(m - mn);
+        float beta  = exp(s - mn);
+        l = l * alpha + beta;
+        float v0 = float(VC.v[off + tid]);
+        float v1 = float(VC.v[off + tid + 64u]);
+        o0 = o0 * alpha + beta * v0;
+        o1 = o1 * alpha + beta * v1;
+        m = mn;
+    }
+
+    // 2. Causal self-attention within the block [0 .. t]
+    for (uint j = 0u; j <= t; ++j) {
+        uint off = j * 256u + kvh * 128u;
+        float k0 = KB.v[off + tid];
+        float k1 = KB.v[off + tid + 64u];
+        float s = subgroupAdd(q0 * k0 + q1 * k1) * pc.scale;
+        float mn = max(m, s);
+        float alpha = exp(m - mn);
+        float beta  = exp(s - mn);
+        l = l * alpha + beta;
+        float v0 = VB.v[off + tid];
+        float v1 = VB.v[off + tid + 64u];
+        o0 = o0 * alpha + beta * v0;
+        o1 = o1 * alpha + beta * v1;
+        m = mn;
+    }
+
+    float inv_l = 1.0 / max(l, 1e-20);
+    O.v[q_off + tid]       = o0 * inv_l;
+    O.v[q_off + tid + 64u] = o1 * inv_l;
+}

@@ -1,0 +1,54 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+
+// Dynamic grouped conv2 (taps=2, G=128, GS=16, H=2048, block_size=8).
+// coeffs layout: [B, 2 (side), 2 (tap), 128 (group)] = [B, 512]
+// base layout:   [2 (side), 2 (tap), 2048 (H)]
+// mode 0: side=0, y = conv(x)
+// mode 1: side=1, y = res + conv(x)
+layout(push_constant) uniform PC {
+    uint64_t x_addr;
+    uint64_t c_addr;
+    uint64_t b_addr;
+    uint64_t r_addr;
+    uint64_t y_addr;
+    uint H;
+    uint B;
+    uint block_size;
+    uint mode; // 0 = side 0, 1 = side 1 + res
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (c >= pc.H || t >= pc.B) return;
+    F32In X = F32In(pc.x_addr);
+    F32In C = F32In(pc.c_addr);
+    F32In B = F32In(pc.b_addr);
+    F32Out Y = F32Out(pc.y_addr);
+
+    uint g = c >> 4; // group_size = 16
+    uint G = pc.H >> 4;
+    uint side = pc.mode;
+    uint pos = t % pc.block_size;
+
+    uint c_off = t * (4u * G) + side * (2u * G);
+    uint b_off = side * (2u * pc.H);
+
+    float coef0 = B.v[b_off + c] + C.v[c_off + g];
+    float acc = coef0 * X.v[t * pc.H + c];
+    if (pos >= 1u) {
+        float coef1 = B.v[b_off + pc.H + c] + C.v[c_off + G + g];
+        acc += coef1 * X.v[(t - 1u) * pc.H + c];
+    }
+    if (pc.mode == 1u) {
+        F32In R = F32In(pc.r_addr);
+        acc += R.v[t * pc.H + c];
+    }
+    Y.v[t * pc.H + c] = acc;
+}

@@ -2,7 +2,7 @@
 
 I wanted to run Alibaba's **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** with **256k lossless FP16 context** on an **AMD Radeon AI PRO R9700 (32 GB)** without installing ROCm, Triton, or GGUF.
 
-So I wrote a standalone C++17 + Vulkan 1.3 inference engine (`28` GLSL compute shaders in `shaders/` using RDNA4 Wave64 subgroups and `VK_KHR_cooperative_matrix` WMMA) that packs official `Qwen/Qwen4-35B-A3B-FP8` safetensors directly into GPU-native NVFP4/FP8 weights, keeps the 20B Layer-1 Engram n-gram table memory-mapped on CPU (`0 GiB` VRAM), wires Qwen4's official 1-layer MTP head for lossless speculative decoding, and exposes an OpenAI-compatible SSE server with two-tier RAM/SSD KV persistence.
+So I wrote a standalone C++17 + Vulkan 1.3 inference engine (`41` GLSL compute shaders in `shaders/` using RDNA4 Wave64 subgroups and `VK_KHR_cooperative_matrix` WMMA) that packs official `Qwen/Qwen4-35B-A3B-FP8` safetensors directly into GPU-native NVFP4/FP8 weights, keeps the 20B Layer-1 Engram n-gram table memory-mapped on CPU (`0 GiB` VRAM), wires both **[RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** (5-layer dynamic grouped-conv drafter with CPU-mmap candidate selector, `block_size=8`) and Qwen4's official 1-layer MTP head for lossless speculative decoding, and exposes an OpenAI-compatible SSE server with two-tier RAM/SSD KV persistence.
 
 ---
 
@@ -12,16 +12,16 @@ So I wrote a standalone C++17 + Vulkan 1.3 inference engine (`28` GLSL compute s
 
 - **30 Gated DeltaNet (GDN) layers + 10 Qwen Sparse Attention (QSA) layers (3:1):** GDN keeps a fixed `60 MiB` recurrent state regardless of context length; only 10 layers store KV (`2` KV heads × `256` dim) with a 4×-compressed MQA indexer (`budget = 2,048` tokens).
 - **4-branch Hyper-Connections (`hc = 4`, `lowrank = 256`):** replaces standard residual layer norms across all 40 layers.
-- **Why pure FP8 won't fit in 32 GB VRAM:** the `40 × 256` routed MoE experts alone take `30.0 GiB` in FP8 (`33.5 GiB` with dense weights). Packing **only** the routed experts to **NVFP4 (`group_size = 16`)** and large dense projections + `lm_head` to **per-row FP8 E4M3FN** brings total VRAM to **`26.98 / 31.86 GiB`** with **full 256k lossless FP16 KV + 1-layer MTP** (`4.88 GiB` free).
+- **Why pure FP8 won't fit in 32 GB VRAM:** the `40 × 256` routed MoE experts alone take `30.0 GiB` in FP8 (`33.5 GiB` with dense weights). Packing **only** the routed experts to **NVFP4 (`group_size = 16`)** and large dense projections + `lm_head` to **per-row FP8 E4M3FN** brings total VRAM to **`26.52 / 31.86 GiB`** with **full 256k lossless FP16 KV + DFlash2** (`5.34 GiB` free).
 
 | Component | Precision / Placement | VRAM |
 |---|---|---:|
 | Routed MoE (`40 × 256` experts, top-8) | NVFP4 (`group_size=16` E2M1 + E4M3) | 16.88 GiB |
 | Dense GDN / QSA / HC / Shared / `lm_head` | Per-row FP8 E4M3FN (norms/routers/indexer BF16/F32) | 2.21 GiB |
 | 256k QSA KV + 4×-compressed indexer | Lossless **FP16** (10 layers, 512-tok `idx_raw` ring) | 5.42 GiB |
-| Official 1-layer MTP + 256k MTP KV + 4× GDN rollback | NVFP4 MoE + FP8 dense + O(1) state ring | 1.38 GiB |
-| Layer-1 20B Engram (`20.5 GiB`) + `embed_tokens` (`0.95 GiB`) | CPU `mmap` (`MADV_RANDOM` + OpenMP) | **0.00 GiB** |
-| **Total Resident VRAM (`ctx = 262,144`)** | **100% GPU weights + KV** | **26.98 GiB** |
+| DFlash2 5-layer drafter + 2k KV + 8× GDN rollback | Per-row FP8 (`256 MiB`) + FP16 KV (`10 MiB`) + O(1) ring (`505 MiB`) | 0.77 GiB |
+| Layer-1 20B Engram (`20.5 GiB`) + `embed_tokens` (`0.95 GiB`) + DFlash2 codebooks (`244 MiB`) | CPU `mmap` (`MADV_RANDOM` + OpenMP) | **0.00 GiB** |
+| **Total Resident VRAM (`ctx = 262,144`)** | **100% GPU weights + KV** | **26.52 GiB** |
 
 ---
 
@@ -31,17 +31,17 @@ Measured on Omarchy (Arch Linux, RADV Vulkan 1.3, AMD Radeon AI PRO R9700 `gfx12
 
 | Engine (`ctx = 262,144`) | VRAM | Cold Load | `code_47` Decode (Wall) | `5.6k` Prefill / Decode | `16k` Prefill / Decode |
 |---|---:|---:|---:|---:|---:|
-| **`qwen4-vk` (NVFP4 MoE + FP8 dense + MTP K=3)** | **26.98 GiB** | **5.19 s** | **98.4–128.0 tok/s (1.79 s)** | 1,405 / **90.8 tok/s** | 1,475 / **88.7 tok/s** |
+| **`qwen4-vk` (NVFP4 MoE + FP8 dense + DFlash2 K=4)** | **26.52 GiB** | **2.71 s** | **147.4 tok/s (1.20 s)** | 1,460 / **94.5 tok/s** | 1,469 / **96.4 tok/s** |
 | `llama.cpp` Vulkan (`Q4_K_M` + MTP K=3) | 30.97 GiB | 6.77 s | 84.7 tok/s (2.60 s) | 1,461 / 75.3 tok/s | 1,619 / 96.6 tok/s |
 | `llama.cpp` Vulkan (`Q4_K_M`, no MTP) | 29.33 GiB | 5.38 s | 85.4 tok/s (2.05 s) | **3,727** / 85.8 tok/s | **3,784** / 83.2 tok/s |
 
 - **Exact needle recall** on both `5,662`-token (`COBALT-FALCON-9472`) and `16,064`-token (`TITANIUM-HAWK-3141`) QSA sparse prompts (pure GPU 2-pass radix-select + 512-element bitonic sort, zero CPU syncs).
-- **Lossless greedy parity:** `K=3` MTP matches `K=0` across `96 / 96` tokens (`0`-token divergence) using a 4-slot O(1) GPU GDN/PLE rollback ring (`0.10 ms` rollback).
-- **Peak code decode:** **`128.0 tok/s`** wall (`101.4 tok/s` pure `B=1` GPU without MTP; `98.2 ms` SSE TTFT; `0.04 s` SSD `Q4KV` slot restore).
+- **Lossless greedy parity:** DFlash2 matches `K=0` baseline across `200 / 200` tokens (`0`-token divergence) using an 8-slot O(1) GPU GDN/PLE rollback ring (`0.10 ms` rollback).
+- **Peak code decode:** **`147.4 tok/s`** wall (`1.20 s` total for 160 tokens — **+74% faster decode / 2.17× faster total wall time** than `llama.cpp` Vulkan's `84.7 tok/s`, `2.60 s`; `101.7 tok/s` pure `B=1` baseline; `0.07 s` SSD `Q4KV` slot restore).
 
 ---
 
-## Key Vulkan Optimizations That Took Decode from `44 → 128 tok/s`
+## Key Vulkan Optimizations That Took Decode from `44 → 147 tok/s`
 
 1. **Per-row FP8 dense + `lm_head` (`matvec_fp8.comp` with `s_lut[256]` LDS):** cut active decode bandwidth from `5.45 → 2.85 GiB/tok` and freed `2.11 GiB` VRAM.
 2. **Parallel Wave64 subgroup `moe_router.comp`:** replaced a serial thread-0 `8×256` loop (`5.69 ms`) with 8 Wave64 `subgroupMax`/`subgroupMin` rounds (`0.35 ms`, **16.3× faster**).

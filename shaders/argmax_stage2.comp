@@ -19,9 +19,11 @@ shared uint  si[256];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.y;
     if (tid < pc.n) {
-        sv[tid] = F32In(pc.part_val_addr).v[tid];
-        si[tid] = U32In(pc.part_idx_addr).v[tid];
+        uint idx = row * pc.n + tid;
+        sv[tid] = F32In(pc.part_val_addr).v[idx];
+        si[tid] = U32In(pc.part_idx_addr).v[idx];
     } else {
         sv[tid] = -3.4e38;
         si[tid] = 0u;
@@ -36,6 +38,6 @@ void main() {
         barrier();
     }
     if (tid == 0u) {
-        U32Out(pc.out_idx_addr).v[0] = si[0];
+        U32Out(pc.out_idx_addr).v[row] = si[0];
     }
 }

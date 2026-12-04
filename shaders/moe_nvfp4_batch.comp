@@ -1,0 +1,159 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Grouped Wave64 NVFP4 MoE for small batches (2 <= B <= 8, e.g. DFlash2/MTP verify).
+// Reads each active expert's weights ONCE for all cnt tokens routed to that expert.
+//   mode 0 (w13 + SwiGLU): rows = 2*I (1024), cols = H (2048). Dispatch: (I/4, min(E, B*8), 1)
+//   mode 1 (w2):           rows = H (2048),   cols = I (512).  Dispatch: (H/4, min(E, B*8), 1)
+layout(local_size_x = 64, local_size_y = 4) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly  buffer UVec2In { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Vec4In  { vec4  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer U32In   { uint  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer F32In   { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32Out  { float v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t w_addr, s_addr, outer_addr;
+    uint64_t counts_addr, offsets_addr, pair_tok_addr, pair_k_addr;
+    uint64_t x_addr, out_addr;
+    uint rows, cols, mode;
+} pc;
+
+shared float s_lut[256];
+shared float s_e2m1[16];
+shared uint  s_tok[8];
+shared uint  s_pk[8];
+
+float decode_e4m3(uint code) {
+    uint sign = (code & 0x80u) << 24;
+    uint exp  = (code & 0x7Fu) >> 3;
+    uint man  = code & 7u;
+    if (exp != 0u) return uintBitsToFloat(sign | ((exp + 120u) << 23) | (man << 20));
+    float v = float(man) * (1.0 / 512.0);
+    return ((code & 0x80u) != 0u) ? -v : v;
+}
+
+void main() {
+    uint e = U32In(pc.offsets_addr).v[256u + gl_WorkGroupID.y];
+    if (e == 0xFFFFFFFFu) return;
+    uint cnt = U32In(pc.counts_addr).v[e];
+    uint off = U32In(pc.offsets_addr).v[e];
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sub = gl_LocalInvocationID.y;
+    uint lid = sub * 64u + tid;
+
+    s_lut[lid] = decode_e4m3(lid);
+    if (lid < 16u) {
+        const float tbl[16] = float[16](
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+           -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+        );
+        s_e2m1[lid] = tbl[lid];
+    }
+    if (lid < cnt && lid < 8u) {
+        s_tok[lid] = U32In(pc.pair_tok_addr).v[off + lid];
+        s_pk[lid]  = U32In(pc.pair_k_addr).v[off + lid];
+    }
+    barrier();
+
+    float outer = F32In(pc.outer_addr).v[e];
+    uint scale_cols = pc.cols >> 4;
+    uint64_t row_w_stride = uint64_t(pc.cols >> 1);
+    uint64_t row_s_stride = uint64_t(scale_cols);
+
+    if (pc.mode == 0u) {
+        uint pair_idx = gl_WorkGroupID.x * 4u + sub;
+        uint half_rows = pc.rows >> 1;
+        if (pair_idx >= half_rows) return;
+
+        uint r0 = 2u * pair_idx;
+        uint64_t w0_bytes = (uint64_t(e) * uint64_t(pc.rows) + uint64_t(r0)) * row_w_stride;
+        uint64_t s0_bytes = (uint64_t(e) * uint64_t(pc.rows) + uint64_t(r0)) * row_s_stride;
+
+        UVec2In wb0 = UVec2In(pc.w_addr + w0_bytes);
+        UVec2In wb1 = UVec2In(pc.w_addr + w0_bytes + row_w_stride);
+        U32In   sb0 = U32In(pc.s_addr + s0_bytes);
+        U32In   sb1 = U32In(pc.s_addr + s0_bytes + row_s_stride);
+
+        float acc0[8];
+        float acc1[8];
+        for (uint m = 0u; m < 8u; ++m) { acc0[m] = 0.0; acc1[m] = 0.0; }
+
+        for (uint b = tid; b < scale_cols; b += 64u) {
+            uint sh = (b & 3u) * 8u;
+            float sc0 = s_lut[(sb0.v[b >> 2] >> sh) & 0xFFu] * outer;
+            float sc1 = s_lut[(sb1.v[b >> 2] >> sh) & 0xFFu] * outer;
+            uvec2 w0 = wb0.v[b];
+            uvec2 w1 = wb1.v[b];
+
+            vec4 g0 = vec4(s_e2m1[(w0.x >>  0u) & 15u], s_e2m1[(w0.x >>  4u) & 15u], s_e2m1[(w0.x >>  8u) & 15u], s_e2m1[(w0.x >> 12u) & 15u]) * sc0;
+            vec4 g1 = vec4(s_e2m1[(w0.x >> 16u) & 15u], s_e2m1[(w0.x >> 20u) & 15u], s_e2m1[(w0.x >> 24u) & 15u], s_e2m1[(w0.x >> 28u) & 15u]) * sc0;
+            vec4 g2 = vec4(s_e2m1[(w0.y >>  0u) & 15u], s_e2m1[(w0.y >>  4u) & 15u], s_e2m1[(w0.y >>  8u) & 15u], s_e2m1[(w0.y >> 12u) & 15u]) * sc0;
+            vec4 g3 = vec4(s_e2m1[(w0.y >> 16u) & 15u], s_e2m1[(w0.y >> 20u) & 15u], s_e2m1[(w0.y >> 24u) & 15u], s_e2m1[(w0.y >> 28u) & 15u]) * sc0;
+
+            vec4 u0 = vec4(s_e2m1[(w1.x >>  0u) & 15u], s_e2m1[(w1.x >>  4u) & 15u], s_e2m1[(w1.x >>  8u) & 15u], s_e2m1[(w1.x >> 12u) & 15u]) * sc1;
+            vec4 u1 = vec4(s_e2m1[(w1.x >> 16u) & 15u], s_e2m1[(w1.x >> 20u) & 15u], s_e2m1[(w1.x >> 24u) & 15u], s_e2m1[(w1.x >> 28u) & 15u]) * sc1;
+            vec4 u2 = vec4(s_e2m1[(w1.y >>  0u) & 15u], s_e2m1[(w1.y >>  4u) & 15u], s_e2m1[(w1.y >>  8u) & 15u], s_e2m1[(w1.y >> 12u) & 15u]) * sc1;
+            vec4 u3 = vec4(s_e2m1[(w1.y >> 16u) & 15u], s_e2m1[(w1.y >> 20u) & 15u], s_e2m1[(w1.y >> 24u) & 15u], s_e2m1[(w1.y >> 28u) & 15u]) * sc1;
+
+            uint xb = b * 4u;
+            for (uint m = 0u; m < cnt; ++m) {
+                Vec4In xbuf = Vec4In(pc.x_addr + uint64_t(s_tok[m]) * uint64_t(pc.cols) * 4ul);
+                vec4 x0 = xbuf.v[xb + 0u];
+                vec4 x1 = xbuf.v[xb + 1u];
+                vec4 x2 = xbuf.v[xb + 2u];
+                vec4 x3 = xbuf.v[xb + 3u];
+                acc0[m] += dot(g0, x0) + dot(g1, x1) + dot(g2, x2) + dot(g3, x3);
+                acc1[m] += dot(u0, x0) + dot(u1, x1) + dot(u2, x2) + dot(u3, x3);
+            }
+        }
+        F32Out OUT = F32Out(pc.out_addr);
+        for (uint m = 0u; m < cnt; ++m) {
+            float a0 = subgroupAdd(acc0[m]);
+            float a1 = subgroupAdd(acc1[m]);
+            if (tid == 0u) {
+                float act = a0 / (1.0 + exp(-a0));
+                OUT.v[(s_tok[m] * 8u + s_pk[m]) * half_rows + pair_idx] = act * a1;
+            }
+        }
+    } else {
+        uint r = gl_WorkGroupID.x * 4u + sub;
+        if (r >= pc.rows) return;
+        uint64_t row_idx = uint64_t(e) * uint64_t(pc.rows) + uint64_t(r);
+        UVec2In wb = UVec2In(pc.w_addr + row_idx * row_w_stride);
+        U32In   sb = U32In(pc.s_addr + row_idx * row_s_stride);
+
+        float acc[8];
+        for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0;
+
+        if (tid < scale_cols) {
+            uint sh = (tid & 3u) * 8u;
+            float sc = s_lut[(sb.v[tid >> 2] >> sh) & 0xFFu] * outer;
+            uvec2 w = wb.v[tid];
+            vec4 w0 = vec4(s_e2m1[(w.x >>  0u) & 15u], s_e2m1[(w.x >>  4u) & 15u], s_e2m1[(w.x >>  8u) & 15u], s_e2m1[(w.x >> 12u) & 15u]) * sc;
+            vec4 w1 = vec4(s_e2m1[(w.x >> 16u) & 15u], s_e2m1[(w.x >> 20u) & 15u], s_e2m1[(w.x >> 24u) & 15u], s_e2m1[(w.x >> 28u) & 15u]) * sc;
+            vec4 w2 = vec4(s_e2m1[(w.y >>  0u) & 15u], s_e2m1[(w.y >>  4u) & 15u], s_e2m1[(w.y >>  8u) & 15u], s_e2m1[(w.y >> 12u) & 15u]) * sc;
+            vec4 w3 = vec4(s_e2m1[(w.y >> 16u) & 15u], s_e2m1[(w.y >> 20u) & 15u], s_e2m1[(w.y >> 24u) & 15u], s_e2m1[(w.y >> 28u) & 15u]) * sc;
+
+            uint xb = tid * 4u;
+            for (uint m = 0u; m < cnt; ++m) {
+                uint slot = s_tok[m] * 8u + s_pk[m];
+                Vec4In xbuf = Vec4In(pc.x_addr + uint64_t(slot) * uint64_t(pc.cols) * 4ul);
+                acc[m] = dot(w0, xbuf.v[xb + 0u]) + dot(w1, xbuf.v[xb + 1u]) +
+                         dot(w2, xbuf.v[xb + 2u]) + dot(w3, xbuf.v[xb + 3u]);
+            }
+        }
+        F32Out OUT = F32Out(pc.out_addr);
+        for (uint m = 0u; m < cnt; ++m) {
+            float total = subgroupAdd(acc[m]);
+            if (tid == 0u) {
+                uint slot = s_tok[m] * 8u + s_pk[m];
+                OUT.v[slot * pc.rows + r] = total;
+            }
+        }
+    }
+}

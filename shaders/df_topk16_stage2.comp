@@ -1,0 +1,70 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer U32In  { uint  v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out { uint  v[]; };
+
+// Stage 2: 1 WG per row, reduces 256*16 = 4096 candidates to global top-16.
+// Dispatch (1, B, 1).
+layout(push_constant) uniform PC {
+    uint64_t in_v_addr;
+    uint64_t in_i_addr;
+    uint64_t out_v_addr;
+    uint64_t out_i_addr;
+    uint B;
+    float multiplier;
+} pc;
+
+shared float s_v[4096];
+shared uint  s_i[4096];
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.B) return;
+
+    F32In IV = F32In(pc.in_v_addr);
+    U32In II = U32In(pc.in_i_addr);
+    uint in_base = row * 4096u;
+    for (uint j = tid; j < 4096u; j += 64u) {
+        s_v[j] = IV.v[in_base + j];
+        s_i[j] = II.v[in_base + j];
+    }
+    barrier();
+
+    F32Out OV = F32Out(pc.out_v_addr);
+    U32Out OI = U32Out(pc.out_i_addr);
+    uint out_base = row * 16u;
+
+    for (uint k = 0u; k < 16u; ++k) {
+        float bv = -1e30;
+        uint  bi = 0xFFFFFFFFu;
+        uint  bj = 0u;
+        for (uint j = tid; j < 4096u; j += 64u) {
+            float v = s_v[j];
+            uint id = s_i[j];
+            if (v > bv || (v == bv && id < bi)) {
+                bv = v;
+                bi = id;
+                bj = j;
+            }
+        }
+        float gmax = subgroupMax(bv);
+        uint cand_id = (bv == gmax) ? bi : 0xFFFFFFFFu;
+        uint win_id = subgroupMin(cand_id);
+        if (tid == 0u) {
+            OV.v[out_base + k] = gmax * pc.multiplier;
+            OI.v[out_base + k] = win_id;
+        }
+        if (bi == win_id) {
+            s_v[bj] = -1e30;
+            s_i[bj] = 0xFFFFFFFFu;
+        }
+        barrier();
+    }
+}
