@@ -2,16 +2,14 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-// Fused hc_post_combine + next hc_norm!
-// 1) res[b, c, i] += blk[b, i] * (2.0 * sigmoid(inj[b, c] * inv_hc))
-// 2) xn[b, c, i] = RMSNorm(res[b, c, :], next_w_norm[c, :])
-// Cuts 80 dispatches + 80 barriers + 2.6 MB VRAM round-trip per token!
+// Fused hc_post_combine + next hc_norm (vec4 vectorized + register-cached res -> zero 2nd VRAM read)
 // Dispatch: x = hc (4), y = B
 layout(local_size_x = 64) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer           F32RW  { float v[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Vec4In  { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer           Vec4RW  { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer F32In   { float v[]; };
 
 layout(push_constant) uniform PC {
     uint64_t res_addr;
@@ -29,26 +27,33 @@ void main() {
     uint c = gl_WorkGroupID.x;
     uint b = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    uint rbase = (b * pc.hc + c) * pc.H;
-    uint bbase = b * pc.H;
+    uint hv4 = pc.H >> 2;
+    uint rbase = (b * pc.hc + c) * hv4;
+    uint bbase = b * hv4;
 
     float w_inj = 2.0 / (1.0 + exp(-(F32In(pc.inj_addr).v[b * pc.hc + c] * pc.inv_hc)));
-    F32RW res = F32RW(pc.res_addr);
-    F32In blk = F32In(pc.blk_addr);
+    Vec4RW res = Vec4RW(pc.res_addr);
+    Vec4In blk = Vec4In(pc.blk_addr);
 
+    // H=2048 -> hv4=512 -> 8 vec4s per thread in registers
+    vec4 reg[8];
     float ss = 0.0;
-    for (uint i = tid; i < pc.H; i += 64u) {
-        float v = res.v[rbase + i] + blk.v[bbase + i] * w_inj;
+    uint k = 0u;
+    for (uint i = tid; i < hv4; i += 64u) {
+        vec4 v = res.v[rbase + i] + blk.v[bbase + i] * w_inj;
         res.v[rbase + i] = v;
-        ss += v * v;
+        ss += dot(v, v);
+        if (k < 8u) reg[k++] = v;
     }
     if (pc.w_norm_addr != 0ul) {
         float inv = inversesqrt(subgroupAdd(ss) / float(pc.H) + pc.eps);
-        F32In wn = F32In(pc.w_norm_addr);
-        F32Out xn = F32Out(pc.xn_addr);
-        uint wbase = c * pc.H;
-        for (uint i = tid; i < pc.H; i += 64u) {
-            xn.v[rbase + i] = res.v[rbase + i] * inv * wn.v[wbase + i];
+        Vec4In wn = Vec4In(pc.w_norm_addr);
+        Vec4Out xn = Vec4Out(pc.xn_addr);
+        uint wbase = c * hv4;
+        k = 0u;
+        for (uint i = tid; i < hv4; i += 64u) {
+            vec4 v = (k < 8u) ? reg[k++] : res.v[rbase + i];
+            xn.v[rbase + i] = v * inv * wn.v[wbase + i];
         }
     }
 }

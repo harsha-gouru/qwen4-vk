@@ -28,6 +28,8 @@ static constexpr uint32_t VK_STYPE_COOP_MAT_FEATURES = 1000506000u;
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -256,6 +258,9 @@ struct VkCtx {
     VkCommandPool cmdp = 0;
     VkCommandBuffer cb = 0;
     VkFence fence = 0;
+    VkPipeline cur_pipe = 0;
+    double last_submit_wait_us = 0.0;
+    double last_host_prep_us = 0.0;
     VkQueryPool qp = 0;
     float ts_period_ns = 1.0f;
     VkPhysicalDeviceMemoryProperties mp{};
@@ -441,6 +446,7 @@ struct VkCtx {
     }
 
     void begin_cmd() {
+        cur_pipe = 0;
         VK_CHECK(vkResetCommandBuffer(cb, 0));
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
                                     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
@@ -449,10 +455,12 @@ struct VkCtx {
 
     void end_submit_wait() {
         VK_CHECK(vkEndCommandBuffer(cb));
+        auto ts0 = std::chrono::steady_clock::now();
         VK_CHECK(vkResetFences(dev, 1, &fence));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
         VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
         VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+        last_submit_wait_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
     }
 
     void barrier() {
@@ -470,7 +478,10 @@ struct VkCtx {
 
     template <typename PC>
     void dispatch(const Pipe& p, const PC& pc, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
+        if (cur_pipe != p.pipe) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
+            cur_pipe = p.pipe;
+        }
         vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PC), &pc);
         vkCmdDispatch(cb, gx, gy, gz);
     }
@@ -664,6 +675,12 @@ struct Qwen4Engine {
 
     // Sequence state
     std::vector<uint32_t> state_tokens;
+    struct StateCheckpoint {
+        std::vector<uint32_t> tokens; // length always multiple of 4
+        std::vector<uint8_t> state;   // snapshot of state_buf (~63 MiB)
+    };
+    std::vector<StateCheckpoint> ckpts;
+    static constexpr size_t MAX_CKPTS = 12;
     GpuBuf staging_kv; // 64 MiB staging for save/restore slot
     // Profiler state (active only during action=="profile")
     bool prof_active = false;
@@ -1124,15 +1141,120 @@ struct Qwen4Engine {
             }
         }
         reset_state();
+        // Background sequential RAM pre-warm for CPU-mmap tables (eliminates 45ms cold NVMe page faults!)
+        {
+            int efd = emb_fd, gfd = eng_fd, dfd = df_cb_fd;
+            size_t esz = emb_sz, gsz = eng_sz, dsz = df_cb_size;
+            const void* eptr = emb_ptr;
+            const void* gptr = eng_ptr;
+            const void* dptr = df_cb_mmap;
+            std::thread([efd, esz, eptr, gfd, gsz, gptr, dfd, dsz, dptr]() {
+                auto warm_fd = [](int fd, size_t sz, const void* ptr, const char* label) {
+                    if (fd < 0 || sz == 0 || !ptr) return;
+                    auto t0 = std::chrono::steady_clock::now();
+                    std::vector<char> buf(4 * 1024 * 1024);
+                    size_t off = 0;
+                    while (off < sz) {
+                        size_t want = std::min(buf.size(), sz - off);
+                        ssize_t n = ::pread(fd, buf.data(), want, (off_t)off);
+                        if (n <= 0) break;
+                        off += (size_t)n;
+                    }
+                    madvise((void*)ptr, sz, MADV_RANDOM);
+                    double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    std::fprintf(stderr, "[prewarm] %s (%.2f GB) resident in RAM in %.2fs\n", label, sz / 1e9, s);
+                };
+                warm_fd(efd, esz, eptr, "embed_bf16.bin");
+                warm_fd(dfd, dsz, dptr, "dflash2_cb_cpu.bin");
+                size_t avail_kb = 0;
+                std::ifstream mi("/proc/meminfo");
+                std::string k; size_t v = 0;
+                while (mi >> k >> v) {
+                    if (k == "MemAvailable:") { avail_kb = v; break; }
+                    mi.ignore(256, '\n');
+                }
+                if (avail_kb >= 28ull * 1024 * 1024) {
+                    warm_fd(gfd, gsz, gptr, "engram_fp8.bin");
+                } else {
+                    std::fprintf(stderr, "[prewarm] skipped engram_fp8.bin (MemAvailable=%.1f GiB < 28 GiB)\n", avail_kb / 1048576.0);
+                }
+            }).detach();
+        }
         std::fprintf(stderr, "qwen4_vk ready on %s | max_ctx=%u | L=%u (GDN=%u, QSA=%u)\n",
                      vk.dev_name.c_str(), max_ctx, L, n_gdn, n_qsa);
     }
 
     void reset_state() {
         state_tokens.clear();
+        ckpts.clear();
         vk.begin_cmd();
         vkCmdFillBuffer(vk.cb, state_buf.buf, 0, state_buf.size, 0);
         vk.end_submit_wait();
+    }
+
+    void save_checkpoint() {
+        size_t n = state_tokens.size();
+        if (n < 4 || (n & 3u) != 0) return;
+        for (const auto& c : ckpts) {
+            if (c.tokens.size() == n && std::equal(c.tokens.begin(), c.tokens.end(), state_tokens.begin())) return;
+        }
+        StateCheckpoint cp;
+        cp.tokens = state_tokens;
+        cp.state.resize((size_t)state_buf.size);
+        uint64_t done = 0;
+        while (done < state_buf.size) {
+            uint64_t chunk = std::min<uint64_t>(state_buf.size - done, staging_kv.size);
+            vk.begin_cmd();
+            VkBufferCopy cpy{done, 0, chunk};
+            vkCmdCopyBuffer(vk.cb, state_buf.buf, staging_kv.buf, 1, &cpy);
+            vk.end_submit_wait();
+            std::memcpy(cp.state.data() + done, staging_kv.mapped, (size_t)chunk);
+            done += chunk;
+        }
+        if (ckpts.size() >= MAX_CKPTS) {
+            // Evict the second entry (keep earliest system-prompt anchor + newest turns)
+            ckpts.erase(ckpts.begin() + 1);
+        }
+        ckpts.push_back(std::move(cp));
+    }
+
+    uint32_t restore_best_checkpoint(const std::vector<uint32_t>& prompt) {
+        // Fast path: live state is already an exact prefix
+        if (!state_tokens.empty() && state_tokens.size() < prompt.size() &&
+            std::equal(state_tokens.begin(), state_tokens.end(), prompt.begin())) {
+            return (uint32_t)state_tokens.size();
+        }
+        // Find deepest 4-aligned checkpoint matching a strict prefix of prompt
+        int best_idx = -1;
+        size_t best_len = 0;
+        for (size_t i = 0; i < ckpts.size(); ++i) {
+            const auto& c = ckpts[i];
+            if (c.tokens.size() < prompt.size() && c.tokens.size() > best_len &&
+                std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin())) {
+                best_len = c.tokens.size();
+                best_idx = (int)i;
+            }
+        }
+        if (best_idx < 0) {
+            reset_state();
+            return 0;
+        }
+        const auto& cp = ckpts[(size_t)best_idx];
+        uint64_t done = 0;
+        while (done < state_buf.size) {
+            uint64_t chunk = std::min<uint64_t>(state_buf.size - done, staging_kv.size);
+            std::memcpy(staging_kv.mapped, cp.state.data() + done, (size_t)chunk);
+            vk.begin_cmd();
+            VkBufferCopy cpy{0, done, chunk};
+            vkCmdCopyBuffer(vk.cb, staging_kv.buf, state_buf.buf, 1, &cpy);
+            vk.end_submit_wait();
+            done += chunk;
+        }
+        state_tokens = cp.tokens;
+        // Prune any checkpoints deeper than restored pos (QSA KV past best_len will be overwritten)
+        ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(),
+            [best_len](const StateCheckpoint& c) { return c.tokens.size() > best_len; }), ckpts.end());
+        return (uint32_t)best_len;
     }
 
     void prepare_host_inputs(const uint32_t* toks, uint32_t B, uint32_t pos0) {
@@ -1196,7 +1318,9 @@ struct Qwen4Engine {
             std::fprintf(stderr, "Context overflow: %u + %u > %u\n", pos0, B, max_ctx);
             return eos_id;
         }
+        auto _hp0 = std::chrono::steady_clock::now();
         prepare_host_inputs(toks, B, pos0);
+        vk.last_host_prep_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - _hp0).count();
         for (uint32_t b = 0; b < B; ++b) state_tokens.push_back(toks[b]);
 
         uint32_t hc_dim = hc * H;
@@ -1225,7 +1349,7 @@ struct Qwen4Engine {
             vk.dispatch(vk.p_hc_down_silu, PCHCDownSilu{w_down.w, w_down.s, s_xn, s_hc_lo, hc_lr, hc_dim, cur_B, inv_hc}, (hc_lr + 3u) / 4u, (cur_B + 7u) / 8u, 1);
             if (w_inj != 0) vk.dispatch(vk.p_hc_inj, PCHCInject{w_inj, s_xn, s_hc_inj, hc_dim}, hc, cur_B, 1);
             vk.barrier();
-            vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{w_up.w, w_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 8u, cur_B, 1);
+            vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{w_up.w, w_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 32u, cur_B, 1);
             vk.barrier();
         };
 
@@ -1258,9 +1382,17 @@ struct Qwen4Engine {
                 vk.barrier();
             }
 
-            // 2. Attention HC mix
+            // 2. Attention HC mix (skip hc_norm when fused into previous layer MLP hc_post_norm!)
             uint32_t _t0 = prof_mark();
-            record_hc_mix(la.ahc_norm, la.ahc_down, la.ahc_up, la.ahc_inject, B, s_res_hc);
+            if (il == 0u || il == ple_layer) {
+                record_hc_mix(la.ahc_norm, la.ahc_down, la.ahc_up, la.ahc_inject, B, s_res_hc);
+            } else {
+                vk.dispatch(vk.p_hc_down_silu, PCHCDownSilu{la.ahc_down.w, la.ahc_down.s, s_xn, s_hc_lo, hc_lr, hc_dim, B, inv_hc}, (hc_lr + 3u) / 4u, (B + 7u) / 8u, 1);
+                vk.dispatch(vk.p_hc_inj, PCHCInject{la.ahc_inject, s_xn, s_hc_inj, hc_dim}, hc, B, 1);
+                vk.barrier();
+                vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{la.ahc_up.w, la.ahc_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 32u, B, 1);
+                vk.barrier();
+            }
             prof_span("hc_mix", _t0, prof_mark()); 
 
             // 3. Linear attention (GDN) or Full attention (QSA)
@@ -1359,7 +1491,7 @@ struct Qwen4Engine {
             vk.dispatch(vk.p_hc_down_silu, PCHCDownSilu{la.mhc_down.w, la.mhc_down.s, s_xn, s_hc_lo, hc_lr, hc_dim, B, inv_hc}, (hc_lr + 3u) / 4u, (B + 7u) / 8u, 1);
             vk.dispatch(vk.p_hc_inj, PCHCInject{la.mhc_inject, s_xn, s_hc_inj, hc_dim}, hc, B, 1);
             vk.barrier();
-            vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{la.mhc_up.w, la.mhc_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 8u, B, 1);
+            vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{la.mhc_up.w, la.mhc_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 32u, B, 1);
             vk.barrier();
             prof_span("hc_mix", _tm0, prof_mark());
 
@@ -1411,10 +1543,18 @@ struct Qwen4Engine {
             vk.barrier();
             prof_span("moe_nvfp4_sh", _te1, prof_mark()); 
 
-            // 7. MLP HC combine
-            vk.dispatch(vk.p_hc_post, PCHCPostCombine{s_res_hc, s_blk_out, s_hc_inj, H, hc, inv_hc},
-                        (H + 63u) / 64u, B, 1);
-            vk.barrier();
+            // 7. MLP HC combine (fused with next layer Attention hc_norm for 38/40 layers!)
+            if (il + 1u < L && (il + 1u) != ple_layer) {
+                uint32_t _tp0 = prof_mark();
+                vk.dispatch(vk.p_hc_post_norm, PCHCPostNorm{s_res_hc, s_blk_out, s_hc_inj, layers[il + 1u].ahc_norm, s_xn, H, hc, inv_hc, eps},
+                            hc, B, 1);
+                vk.barrier();
+                prof_span("hc_mix", _tp0, prof_mark());
+            } else {
+                vk.dispatch(vk.p_hc_post, PCHCPostCombine{s_res_hc, s_blk_out, s_hc_inj, H, hc, inv_hc},
+                            (H + 63u) / 64u, B, 1);
+                vk.barrier();
+            }
         }
 
         uint32_t out_tok = 0;
@@ -1489,7 +1629,7 @@ struct Qwen4Engine {
             vk.dispatch(vk.p_hc_down_silu, PCHCDownSilu{w_down.w, w_down.s, s_xn, s_hc_lo, hc_lr, hc_dim, 1u, inv_hc}, (hc_lr + 3u) / 4u, 1, 1);
             if (w_inj != 0) vk.dispatch(vk.p_hc_inj, PCHCInject{w_inj, s_xn, s_hc_inj, hc_dim}, hc, 1, 1);
             vk.barrier();
-            vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{w_up.w, w_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 8u, 1, 1);
+            vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{w_up.w, w_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 32u, 1, 1);
             vk.barrier();
         };
 
@@ -1886,6 +2026,7 @@ struct Qwen4Engine {
         char magic[4]; uint32_t ver = 0, n_tok = 0;
         f.read(magic, 4); f.read((char*)&ver, 4); f.read((char*)&n_tok, 4);
         if (!f || std::memcmp(magic, "Q4KV", 4) != 0 || ver != 1 || n_tok > max_ctx) return false;
+        ckpts.clear();
         state_tokens.resize(n_tok);
         if (n_tok > 0) f.read((char*)state_tokens.data(), (std::streamsize)n_tok * 4);
 
@@ -2056,20 +2197,20 @@ int main(int argc, char** argv) {
             }
             std::mt19937 rng(seed);
 
-            // Exact prefix reuse for recurrent GDN + QSA state
-            uint32_t cached = 0;
-            if (!eng.state_tokens.empty() && eng.state_tokens.size() < prompt.size() &&
-                std::equal(eng.state_tokens.begin(), eng.state_tokens.end(), prompt.begin())) {
-                cached = (uint32_t)eng.state_tokens.size();
-            } else {
-                eng.reset_state();
-            }
+            // Prefix reuse via live state or deepest 4-aligned GDN/PLE state checkpoint
+            uint32_t cached = eng.restore_best_checkpoint(prompt);
+            // Save a 4-aligned checkpoint right before the assistant/<think> suffix (~8 tokens)
+            size_t turn_ckpt_pos = (prompt.size() > 8) ? ((prompt.size() - 8) & ~size_t(3)) : 0;
 
             auto t0 = std::chrono::steady_clock::now();
             bool need_host_logits = (temp > 0.0f);
             uint32_t first_tok = eng.eos_id;
-            for (size_t off = cached; off < prompt.size(); off += MAX_BATCH) {
-                uint32_t B = (uint32_t)std::min<size_t>(MAX_BATCH, prompt.size() - off);
+            for (size_t off = cached; off < prompt.size(); ) {
+                size_t step = std::min<size_t>(MAX_BATCH, prompt.size() - off);
+                if (turn_ckpt_pos > off && off + step > turn_ckpt_pos) {
+                    step = turn_ckpt_pos - off;
+                }
+                uint32_t B = (uint32_t)step;
                 bool last = (off + B == prompt.size());
                 uint32_t argm = eng.forward_batch(prompt.data() + off, B, last, last && need_host_logits);
                 if (last) first_tok = need_host_logits ? eng.sample_from_host_logits(temp, top_p, top_k_s, pres_pen, {}, rng) : argm;
@@ -2084,6 +2225,10 @@ int main(int argc, char** argv) {
                                                     eng.s_mtp_h_save + (uint64_t)b * eng.hc * eng.H * 4ull);
                         }
                     }
+                }
+                off += B;
+                if (off == turn_ckpt_pos || (off < turn_ckpt_pos && (off % 4096 == 0))) {
+                    eng.save_checkpoint();
                 }
             }
             auto t1 = std::chrono::steady_clock::now();
@@ -2260,6 +2405,21 @@ int main(int argc, char** argv) {
                 }
             }
             eng.prof_active = false;
+            // Measure true non-profiled wall time & CPU-record vs GPU-submit/wait split
+            double real_wall_us = 0.0, real_wait_us = 0.0, real_prep_us = 0.0;
+            if (pbatch == 1) {
+                for (uint32_t s = 0; s < steps; ++s) {
+                    auto rt0 = std::chrono::steady_clock::now();
+                    cur_tok = eng.forward_batch(&cur_tok, 1, true, false);
+                    real_wall_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - rt0).count();
+                    real_wait_us += eng.vk.last_submit_wait_us;
+                    real_prep_us += eng.vk.last_host_prep_us;
+                }
+                real_wall_us /= (double)steps;
+                real_wait_us /= (double)steps;
+                real_prep_us /= (double)steps;
+            }
+            double real_cpu_us = std::max(0.0, real_wall_us - real_wait_us);
             double gpu_us = 0.0;
             for (auto& kv : acc_us) { kv.second /= (double)steps; gpu_us += kv.second; }
             double wall_us = wall_us_sum / (double)steps;
@@ -2272,6 +2432,8 @@ int main(int argc, char** argv) {
             os << "{\"steps\":" << steps << ",\"ts_period_ns\":" << eng.vk.ts_period_ns
                << ",\"gpu_us\":" << gpu_us << ",\"wall_us\":" << wall_us << ",\"overhead_us\":" << overhead_us
                << ",\"gpu_tok_s\":" << gpu_tps << ",\"wall_tok_s\":" << wall_tps
+               << ",\"real_wall_us\":" << real_wall_us << ",\"real_cpu_us\":" << real_cpu_us
+               << ",\"real_prep_us\":" << real_prep_us << ",\"real_rec_us\":" << std::max(0.0, real_cpu_us - real_prep_us) << ",\"real_wait_us\":" << real_wait_us << ",\"real_tok_s\":" << (real_wall_us > 0 ? 1e6 / real_wall_us : 0.0)
                << ",\"active_weight_bytes\":" << (uint64_t)active_bytes
                << ",\"eff_gb_s\":" << eff_gb_s << ",\"roofline_gb_s\":640.0,\"roofline_pct\":" << (eff_gb_s / 640.0 * 100.0)
                << ",\"ops\":{";
