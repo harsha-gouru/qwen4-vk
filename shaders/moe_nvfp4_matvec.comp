@@ -11,6 +11,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4)  readonly  buffer F
 layout(buffer_reference, std430, buffer_reference_align = 4)  writeonly buffer F32Out  { float v[]; };
 
 // NVFP4 MoE for B >= 1 tokens (z = batch index b):
+//   Optimized with 256-entry vec2 nibble-pair LUT (halves LDS reads: 16 -> 8/block) + 256-entry E4M3 scale LUT (eliminates branchy ALU decode).
 //   mode 0 (w13 + SwiGLU): rows = 2*I (1024), cols = H (2048). Dispatch: (I/4, 8, B)
 //   mode 1 (w2 + weighted reduce): rows = H (2048), cols = I (512). Dispatch: (H/4, 1, B)
 layout(push_constant) uniform PC {
@@ -26,12 +27,13 @@ layout(push_constant) uniform PC {
     uint mode;
 } pc;
 
-shared float s_e2m1[16];
+shared vec2  s_lut2[256];
+shared float s_e4m3[256];
 shared uint  s_ids[8];
 shared float s_outer[8];
 shared float s_kscale[8];
 
-float decode_e4m3_fast(uint code) {
+float decode_e4m3_init(uint code) {
     uint sign = (code & 0x80u) << 24;
     uint exp  = (code & 0x7Fu) >> 3;
     uint man  = code & 7u;
@@ -41,27 +43,22 @@ float decode_e4m3_fast(uint code) {
 }
 
 float block16_dot(uint wx, uint wy, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
-    vec4 w0 = vec4(s_e2m1[(wx >>  0u) & 15u], s_e2m1[(wx >>  4u) & 15u],
-                   s_e2m1[(wx >>  8u) & 15u], s_e2m1[(wx >> 12u) & 15u]);
-    vec4 w1 = vec4(s_e2m1[(wx >> 16u) & 15u], s_e2m1[(wx >> 20u) & 15u],
-                   s_e2m1[(wx >> 24u) & 15u], s_e2m1[(wx >> 28u) & 15u]);
-    vec4 w2 = vec4(s_e2m1[(wy >>  0u) & 15u], s_e2m1[(wy >>  4u) & 15u],
-                   s_e2m1[(wy >>  8u) & 15u], s_e2m1[(wy >> 12u) & 15u]);
-    vec4 w3 = vec4(s_e2m1[(wy >> 16u) & 15u], s_e2m1[(wy >> 20u) & 15u],
-                   s_e2m1[(wy >> 24u) & 15u], s_e2m1[(wy >> 28u) & 15u]);
+    vec4 w0 = vec4(s_lut2[ wx        & 255u], s_lut2[(wx >>  8u) & 255u]);
+    vec4 w1 = vec4(s_lut2[(wx >> 16u) & 255u], s_lut2[(wx >> 24u) & 255u]);
+    vec4 w2 = vec4(s_lut2[ wy        & 255u], s_lut2[(wy >>  8u) & 255u]);
+    vec4 w3 = vec4(s_lut2[(wy >> 16u) & 255u], s_lut2[(wy >> 24u) & 255u]);
     return dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
 }
 
 void main() {
     uint batch_idx = gl_WorkGroupID.z;
-    uint lid = gl_LocalInvocationID.y * 64u + gl_LocalInvocationID.x;
-    if (lid < 16u) {
-        const float tbl[16] = float[16](
-            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-           -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
-        );
-        s_e2m1[lid] = tbl[lid];
-    }
+    uint lid = gl_LocalInvocationID.y * 64u + gl_LocalInvocationID.x; // 0..255
+    const float tbl[16] = float[16](
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+       -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+    );
+    s_lut2[lid] = vec2(tbl[lid & 15u], tbl[(lid >> 4u) & 15u]);
+    s_e4m3[lid] = decode_e4m3_init(lid);
     if (lid < 8u) {
         uint e = U32In(pc.ids_addr).v[batch_idx * 8u + lid];
         s_ids[lid] = e;
@@ -103,8 +100,8 @@ void main() {
             vec4 x2 = xbuf.v[xb + 2u];
             vec4 x3 = xbuf.v[xb + 3u];
             uint sh = (b & 3u) * 8u;
-            float sc0 = decode_e4m3_fast((sb0.v[b >> 2] >> sh) & 0xFFu) * outer;
-            float sc1 = decode_e4m3_fast((sb1.v[b >> 2] >> sh) & 0xFFu) * outer;
+            float sc0 = s_e4m3[(sb0.v[b >> 2] >> sh) & 0xFFu] * outer;
+            float sc1 = s_e4m3[(sb1.v[b >> 2] >> sh) & 0xFFu] * outer;
             uvec2 w0 = wb0.v[b];
             uvec2 w1 = wb1.v[b];
             acc0 += block16_dot(w0.x, w0.y, x0, x1, x2, x3) * sc0;
@@ -134,7 +131,7 @@ void main() {
             U32In   sb = U32In(pc.s_addr + row_idx * row_s_bytes);
             uint xb = idx * 4u;
             uint sh = (b & 3u) * 8u;
-            float sc = decode_e4m3_fast((sb.v[b >> 2] >> sh) & 0xFFu) * s_kscale[k];
+            float sc = s_e4m3[(sb.v[b >> 2] >> sh) & 0xFFu] * s_kscale[k];
             uvec2 w = wb.v[b];
             acc += block16_dot(w.x, w.y, xall.v[xb+0u], xall.v[xb+1u], xall.v[xb+2u], xall.v[xb+3u]) * sc;
         }
