@@ -2,9 +2,9 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-// Fused hc_post_combine + next hc_norm (vec4 vectorized + register-cached res -> zero 2nd VRAM read)
+// 4-wave/WG (256 threads) fused hc_post_combine + next hc_norm (2 vec4s/thread in registers)
 // Dispatch: x = hc (4), y = B
-layout(local_size_x = 64) in;
+layout(local_size_x = 64, local_size_y = 4) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly  buffer Vec4In  { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer           Vec4RW  { vec4 v[]; };
@@ -15,7 +15,7 @@ layout(push_constant) uniform PC {
     uint64_t res_addr;
     uint64_t blk_addr;
     uint64_t inj_addr;
-    uint64_t w_norm_addr; // 0 if no norm needed
+    uint64_t w_norm_addr;
     uint64_t xn_addr;
     uint H;
     uint hc;
@@ -23,11 +23,15 @@ layout(push_constant) uniform PC {
     float eps;
 } pc;
 
+shared float s_ss[4];
+
 void main() {
     uint c = gl_WorkGroupID.x;
     uint b = gl_WorkGroupID.y;
     uint tid = gl_LocalInvocationID.x;
-    uint hv4 = pc.H >> 2;
+    uint wy  = gl_LocalInvocationID.y;
+    uint lid = wy * 64u + tid; // 0..255
+    uint hv4 = pc.H >> 2;      // 512 -> 2 vec4s per thread
     uint rbase = (b * pc.hc + c) * hv4;
     uint bbase = b * hv4;
 
@@ -35,24 +39,27 @@ void main() {
     Vec4RW res = Vec4RW(pc.res_addr);
     Vec4In blk = Vec4In(pc.blk_addr);
 
-    // H=2048 -> hv4=512 -> 8 vec4s per thread in registers
-    vec4 reg[8];
+    vec4 reg[2];
     float ss = 0.0;
     uint k = 0u;
-    for (uint i = tid; i < hv4; i += 64u) {
+    for (uint i = lid; i < hv4; i += 256u) {
         vec4 v = res.v[rbase + i] + blk.v[bbase + i] * w_inj;
         res.v[rbase + i] = v;
         ss += dot(v, v);
-        if (k < 8u) reg[k++] = v;
+        if (k < 2u) reg[k++] = v;
     }
     if (pc.w_norm_addr != 0ul) {
-        float inv = inversesqrt(subgroupAdd(ss) / float(pc.H) + pc.eps);
+        float wsum = subgroupAdd(ss);
+        if (tid == 0u) s_ss[wy] = wsum;
+        barrier();
+        float total = s_ss[0] + s_ss[1] + s_ss[2] + s_ss[3];
+        float inv = inversesqrt(total / float(pc.H) + pc.eps);
         Vec4In wn = Vec4In(pc.w_norm_addr);
         Vec4Out xn = Vec4Out(pc.xn_addr);
         uint wbase = c * hv4;
         k = 0u;
-        for (uint i = tid; i < hv4; i += 64u) {
-            vec4 v = (k < 8u) ? reg[k++] : res.v[rbase + i];
+        for (uint i = lid; i < hv4; i += 256u) {
+            vec4 v = (k < 2u) ? reg[k++] : res.v[rbase + i];
             xn.v[rbase + i] = v * inv * wn.v[wbase + i];
         }
     }

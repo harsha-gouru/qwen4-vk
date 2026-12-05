@@ -2,13 +2,14 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-layout(local_size_x = 64) in;
+// High-occupancy 4-wave/WG Gated DeltaNet: each wave owns 32 of the 128 k-rows (s_reg[32] -> zero VGPR spill!).
+// 64 WGs x 4 waves = 256 active waves across 64 RDNA4 CUs (4x occupancy vs 1-wave s_reg[128]).
+layout(local_size_x = 64, local_size_y = 4) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly  buffer F32In  { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer           F32RW  { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out { float v[]; };
 
-// Register-resident Gated DeltaNet with optional per-step rollback ring snapshot (ring_base_addr != 0).
 layout(push_constant) uniform PC {
     uint64_t qkv_addr;
     uint64_t a_addr;
@@ -31,12 +32,16 @@ shared float sq[128];
 shared float sk[128];
 shared float s_decay;
 shared float s_beta;
+shared float s_kv[4][64];
+shared float s_o[4][64];
 
 void main() {
     uint tiles_per_head = pc.head_v_dim >> 6u;
     uint h_v = gl_WorkGroupID.x / tiles_per_head;
     uint v_tile = gl_WorkGroupID.x % tiles_per_head;
-    uint tid = gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x; // 0..63
+    uint wy  = gl_LocalInvocationID.y; // 0..3
+    uint i0  = wy * 32u;
     uint v_col = v_tile * 64u + tid;
     uint expand = pc.num_v_heads / pc.num_k_heads;
     uint h_k = h_v / expand;
@@ -57,64 +62,75 @@ void main() {
     float neg_exp_a = -exp(a_log);
     float q_scale = inversesqrt(float(pc.head_k_dim));
 
-    float s_reg[128];
-    for (uint i = 0u; i < 128u; ++i) {
-        s_reg[i] = st.v[st_head_base + i * pc.head_v_dim + v_col];
+    float s_reg[32];
+    for (uint k = 0u; k < 32u; ++k) {
+        s_reg[k] = st.v[st_head_base + (i0 + k) * pc.head_v_dim + v_col];
     }
 
     for (uint t = 0u; t < pc.B; ++t) {
         uint tbase = t * qkv_stride;
-        float lq2 = 0.0, lk2 = 0.0;
-        for (uint i = tid; i < 128u; i += 64u) {
-            float qv = qkv.v[tbase + h_k * 128u + i];
-            float kv = qkv.v[tbase + k_off + h_k * 128u + i];
-            sq[i] = qv;
-            sk[i] = kv;
-            lq2 += qv * qv;
-            lk2 += kv * kv;
-        }
-        float inv_q = inversesqrt(subgroupAdd(lq2) + pc.eps) * q_scale;
-        float inv_k = inversesqrt(subgroupAdd(lk2) + pc.eps);
-        for (uint i = tid; i < 128u; i += 64u) {
-            sq[i] *= inv_q;
-            sk[i] *= inv_k;
-        }
-        if (tid == 0u) {
-            float bv = bin.v[t * pc.num_v_heads + h_v];
-            s_beta = 1.0 / (1.0 + exp(-bv));
-            float av = ain.v[t * pc.num_v_heads + h_v] + dt_bias;
-            float sp = (av > 20.0) ? av : log(1.0 + exp(av));
-            s_decay = exp(neg_exp_a * sp);
+        if (wy == 0u) {
+            float lq2 = 0.0, lk2 = 0.0;
+            for (uint i = tid; i < 128u; i += 64u) {
+                float qv = qkv.v[tbase + h_k * 128u + i];
+                float kv = qkv.v[tbase + k_off + h_k * 128u + i];
+                sq[i] = qv;
+                sk[i] = kv;
+                lq2 += qv * qv;
+                lk2 += kv * kv;
+            }
+            float inv_q = inversesqrt(subgroupAdd(lq2) + pc.eps) * q_scale;
+            float inv_k = inversesqrt(subgroupAdd(lk2) + pc.eps);
+            for (uint i = tid; i < 128u; i += 64u) {
+                sq[i] *= inv_q;
+                sk[i] *= inv_k;
+            }
+            if (tid == 0u) {
+                float bv = bin.v[t * pc.num_v_heads + h_v];
+                s_beta = 1.0 / (1.0 + exp(-bv));
+                float av = ain.v[t * pc.num_v_heads + h_v] + dt_bias;
+                float sp = (av > 20.0) ? av : log(1.0 + exp(av));
+                s_decay = exp(neg_exp_a * sp);
+            }
         }
         barrier();
 
         float decay = s_decay;
         float beta = s_beta;
-        float kv_mem = 0.0;
-        for (uint i = 0u; i < 128u; ++i) {
-            float sv = s_reg[i] * decay;
-            s_reg[i] = sv;
-            kv_mem += sv * sk[i];
+        float kv_part = 0.0;
+        for (uint k = 0u; k < 32u; ++k) {
+            float sv = s_reg[k] * decay;
+            s_reg[k] = sv;
+            kv_part += sv * sk[i0 + k];
         }
+        s_kv[wy][tid] = kv_part;
+        barrier();
+
+        float kv_mem = s_kv[0][tid] + s_kv[1][tid] + s_kv[2][tid] + s_kv[3][tid];
         float v_cur = qkv.v[tbase + v_off + h_v * pc.head_v_dim + v_col];
         float delta = (v_cur - kv_mem) * beta;
-        float o = 0.0;
-        for (uint i = 0u; i < 128u; ++i) {
-            float sv = s_reg[i] + sk[i] * delta;
-            s_reg[i] = sv;
-            o += sv * sq[i];
+        float o_part = 0.0;
+        for (uint k = 0u; k < 32u; ++k) {
+            float sv = s_reg[k] + sk[i0 + k] * delta;
+            s_reg[k] = sv;
+            o_part += sv * sq[i0 + k];
         }
-        yout.v[t * (pc.num_v_heads * pc.head_v_dim) + h_v * pc.head_v_dim + v_col] = o;
+        s_o[wy][tid] = o_part;
         if (pc.ring_base_addr != 0ul) {
             F32Out rst = F32Out(pc.ring_base_addr + uint64_t(t) * pc.ring_stride);
-            for (uint i = 0u; i < 128u; ++i) {
-                rst.v[st_head_base + i * pc.head_v_dim + v_col] = s_reg[i];
+            for (uint k = 0u; k < 32u; ++k) {
+                rst.v[st_head_base + (i0 + k) * pc.head_v_dim + v_col] = s_reg[k];
             }
         }
         barrier();
+
+        if (wy == 0u) {
+            yout.v[t * (pc.num_v_heads * pc.head_v_dim) + h_v * pc.head_v_dim + v_col] =
+                s_o[0][tid] + s_o[1][tid] + s_o[2][tid] + s_o[3][tid];
+        }
     }
 
-    for (uint i = 0u; i < 128u; ++i) {
-        st.v[st_head_base + i * pc.head_v_dim + v_col] = s_reg[i];
+    for (uint k = 0u; k < 32u; ++k) {
+        st.v[st_head_base + (i0 + k) * pc.head_v_dim + v_col] = s_reg[k];
     }
 }
