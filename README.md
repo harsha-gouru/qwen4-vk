@@ -31,13 +31,13 @@ Measured on Omarchy (Arch Linux, RADV Vulkan 1.3, AMD Radeon AI PRO R9700 `gfx12
 
 | Engine (`ctx = 262,144`) | VRAM | Cold Load | `code_47` Decode (Wall) | `5.6k` Prefill / Decode | `16k` Prefill / Decode |
 |---|---:|---:|---:|---:|---:|
-| **`qwen4-vk` (NVFP4 MoE + FP8 dense + DFlash2 K=4)** | **26.52 GiB** | **2.71 s** | **147.4 tok/s (1.20 s)** | 1,460 / **94.5 tok/s** | 1,469 / **96.4 tok/s** |
+| **`qwen4-vk` (512k FP8 KV + fused HC + DFlash2 K=4)** | **26.38 GiB** | **2.71 s** | **167.9 tok/s (1.01 s)** | 1,332 / **96.9 tok/s** | 1,441 / **100.2 tok/s** |
 | `llama.cpp` Vulkan (`Q4_K_M` + MTP K=3) | 30.97 GiB | 6.77 s | 84.7 tok/s (2.60 s) | 1,461 / 75.3 tok/s | 1,619 / 96.6 tok/s |
 | `llama.cpp` Vulkan (`Q4_K_M`, no MTP) | 29.33 GiB | 5.38 s | 85.4 tok/s (2.05 s) | **3,727** / 85.8 tok/s | **3,784** / 83.2 tok/s |
 
 - **Exact needle recall** on both `5,662`-token (`COBALT-FALCON-9472`) and `16,064`-token (`TITANIUM-HAWK-3141`) QSA sparse prompts (pure GPU 2-pass radix-select + 512-element bitonic sort, zero CPU syncs).
 - **Lossless greedy parity:** DFlash2 matches `K=0` baseline across `200 / 200` tokens (`0`-token divergence) using an 8-slot O(1) GPU GDN/PLE rollback ring (`0.10 ms` rollback).
-- **Peak code decode:** **`147.4 tok/s`** wall (`1.20 s` total for 160 tokens — **+74% faster decode / 2.17× faster total wall time** than `llama.cpp` Vulkan's `84.7 tok/s`, `2.60 s`; `101.7 tok/s` pure `B=1` baseline; `0.07 s` SSD `Q4KV` slot restore).
+- **Peak code decode:** **`167.9 tok/s`** wall (`1.01 s` total for 160 tokens — **+98% faster decode / 2.57× faster total wall time** than `llama.cpp` Vulkan's `84.7 tok/s`, `2.60 s`; **`122.5 tok/s`** pure `B=1` wall / **`136.8 tok/s`** GPU at `65.3%` GDDR6 roofline; `0.07 s` SSD `Q4KV` slot restore).
 
 ---
 
@@ -45,7 +45,7 @@ Measured on Omarchy (Arch Linux, RADV Vulkan 1.3, AMD Radeon AI PRO R9700 `gfx12
 
 ---
 
-## Key Vulkan Optimizations That Took Decode from `44 → 147 tok/s`
+## Key Vulkan Optimizations That Took Decode from `44 → 167.9 tok/s`
 
 ![Step-by-Step Optimization Ladder](docs/charts/02_qwen4_optimization_ladder.png)
 
