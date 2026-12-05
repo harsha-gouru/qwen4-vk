@@ -1,6 +1,6 @@
 [
   {
-    "engine": "qwen4-vk (NVFP4 MoE + FP8 dense + DFlash2 K=4 + fused HC + warm Engram, ctx=524288)",
+    "engine": "qwen4-vk (512k FP8 KV + 4-wave GDN/HC + warm Engram + DFlash2 K=4)",
     "load_s": 2.71,
     "vram_gib": 26.38,
     "runs": {
@@ -8,8 +8,8 @@
         "prompt_tokens": 47,
         "completion_tokens": 160,
         "prefill_tps": 411.9,
-        "decode_tps": 167.9,
-        "wall_s": 1.01,
+        "decode_tps": 173.9,
+        "wall_s": 1.06,
         "content_preview": "# Fibonacci with Dynamic Programming\n\n```python\ndef fibonacci(n):\n    \"\"\"Compute"
       },
       "needle_5.6k": {
