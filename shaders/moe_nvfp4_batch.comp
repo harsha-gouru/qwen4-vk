@@ -4,7 +4,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 // Grouped Wave64 NVFP4 MoE for small batches (2 <= B <= 8, e.g. DFlash2/MTP verify).
-// Reads each active expert's weights ONCE for all cnt tokens routed to that expert.
+// Optimized with 256-entry vec2 nibble-pair LUT (halves LDS reads: 32 -> 16/iter in mode 0, 16 -> 8 in mode 1).
 //   mode 0 (w13 + SwiGLU): rows = 2*I (1024), cols = H (2048). Dispatch: (I/4, min(E, B*8), 1)
 //   mode 1 (w2):           rows = H (2048),   cols = I (512).  Dispatch: (H/4, min(E, B*8), 1)
 layout(local_size_x = 64, local_size_y = 4) in;
@@ -23,7 +23,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float s_lut[256];
-shared float s_e2m1[16];
+shared vec2  s_lut2[256];
 shared uint  s_tok[8];
 shared uint  s_pk[8];
 
@@ -47,13 +47,11 @@ void main() {
     uint lid = sub * 64u + tid;
 
     s_lut[lid] = decode_e4m3(lid);
-    if (lid < 16u) {
-        const float tbl[16] = float[16](
-            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-           -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
-        );
-        s_e2m1[lid] = tbl[lid];
-    }
+    const float tbl[16] = float[16](
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+       -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+    );
+    s_lut2[lid] = vec2(tbl[lid & 15u], tbl[(lid >> 4u) & 15u]);
     if (lid < cnt && lid < 8u) {
         s_tok[lid] = U32In(pc.pair_tok_addr).v[off + lid];
         s_pk[lid]  = U32In(pc.pair_k_addr).v[off + lid];
@@ -90,15 +88,15 @@ void main() {
             uvec2 w0 = wb0.v[b];
             uvec2 w1 = wb1.v[b];
 
-            vec4 g0 = vec4(s_e2m1[(w0.x >>  0u) & 15u], s_e2m1[(w0.x >>  4u) & 15u], s_e2m1[(w0.x >>  8u) & 15u], s_e2m1[(w0.x >> 12u) & 15u]) * sc0;
-            vec4 g1 = vec4(s_e2m1[(w0.x >> 16u) & 15u], s_e2m1[(w0.x >> 20u) & 15u], s_e2m1[(w0.x >> 24u) & 15u], s_e2m1[(w0.x >> 28u) & 15u]) * sc0;
-            vec4 g2 = vec4(s_e2m1[(w0.y >>  0u) & 15u], s_e2m1[(w0.y >>  4u) & 15u], s_e2m1[(w0.y >>  8u) & 15u], s_e2m1[(w0.y >> 12u) & 15u]) * sc0;
-            vec4 g3 = vec4(s_e2m1[(w0.y >> 16u) & 15u], s_e2m1[(w0.y >> 20u) & 15u], s_e2m1[(w0.y >> 24u) & 15u], s_e2m1[(w0.y >> 28u) & 15u]) * sc0;
+            vec4 g0 = vec4(s_lut2[ w0.x        & 255u], s_lut2[(w0.x >>  8u) & 255u]) * sc0;
+            vec4 g1 = vec4(s_lut2[(w0.x >> 16u) & 255u], s_lut2[(w0.x >> 24u) & 255u]) * sc0;
+            vec4 g2 = vec4(s_lut2[ w0.y        & 255u], s_lut2[(w0.y >>  8u) & 255u]) * sc0;
+            vec4 g3 = vec4(s_lut2[(w0.y >> 16u) & 255u], s_lut2[(w0.y >> 24u) & 255u]) * sc0;
 
-            vec4 u0 = vec4(s_e2m1[(w1.x >>  0u) & 15u], s_e2m1[(w1.x >>  4u) & 15u], s_e2m1[(w1.x >>  8u) & 15u], s_e2m1[(w1.x >> 12u) & 15u]) * sc1;
-            vec4 u1 = vec4(s_e2m1[(w1.x >> 16u) & 15u], s_e2m1[(w1.x >> 20u) & 15u], s_e2m1[(w1.x >> 24u) & 15u], s_e2m1[(w1.x >> 28u) & 15u]) * sc1;
-            vec4 u2 = vec4(s_e2m1[(w1.y >>  0u) & 15u], s_e2m1[(w1.y >>  4u) & 15u], s_e2m1[(w1.y >>  8u) & 15u], s_e2m1[(w1.y >> 12u) & 15u]) * sc1;
-            vec4 u3 = vec4(s_e2m1[(w1.y >> 16u) & 15u], s_e2m1[(w1.y >> 20u) & 15u], s_e2m1[(w1.y >> 24u) & 15u], s_e2m1[(w1.y >> 28u) & 15u]) * sc1;
+            vec4 u0 = vec4(s_lut2[ w1.x        & 255u], s_lut2[(w1.x >>  8u) & 255u]) * sc1;
+            vec4 u1 = vec4(s_lut2[(w1.x >> 16u) & 255u], s_lut2[(w1.x >> 24u) & 255u]) * sc1;
+            vec4 u2 = vec4(s_lut2[ w1.y        & 255u], s_lut2[(w1.y >>  8u) & 255u]) * sc1;
+            vec4 u3 = vec4(s_lut2[(w1.y >> 16u) & 255u], s_lut2[(w1.y >> 24u) & 255u]) * sc1;
 
             uint xb = b * 4u;
             for (uint m = 0u; m < cnt; ++m) {
@@ -134,10 +132,10 @@ void main() {
             uint sh = (tid & 3u) * 8u;
             float sc = s_lut[(sb.v[tid >> 2] >> sh) & 0xFFu] * outer;
             uvec2 w = wb.v[tid];
-            vec4 w0 = vec4(s_e2m1[(w.x >>  0u) & 15u], s_e2m1[(w.x >>  4u) & 15u], s_e2m1[(w.x >>  8u) & 15u], s_e2m1[(w.x >> 12u) & 15u]) * sc;
-            vec4 w1 = vec4(s_e2m1[(w.x >> 16u) & 15u], s_e2m1[(w.x >> 20u) & 15u], s_e2m1[(w.x >> 24u) & 15u], s_e2m1[(w.x >> 28u) & 15u]) * sc;
-            vec4 w2 = vec4(s_e2m1[(w.y >>  0u) & 15u], s_e2m1[(w.y >>  4u) & 15u], s_e2m1[(w.y >>  8u) & 15u], s_e2m1[(w.y >> 12u) & 15u]) * sc;
-            vec4 w3 = vec4(s_e2m1[(w.y >> 16u) & 15u], s_e2m1[(w.y >> 20u) & 15u], s_e2m1[(w.y >> 24u) & 15u], s_e2m1[(w.y >> 28u) & 15u]) * sc;
+            vec4 w0 = vec4(s_lut2[ w.x        & 255u], s_lut2[(w.x >>  8u) & 255u]) * sc;
+            vec4 w1 = vec4(s_lut2[(w.x >> 16u) & 255u], s_lut2[(w.x >> 24u) & 255u]) * sc;
+            vec4 w2 = vec4(s_lut2[ w.y        & 255u], s_lut2[(w.y >>  8u) & 255u]) * sc;
+            vec4 w3 = vec4(s_lut2[(w.y >> 16u) & 255u], s_lut2[(w.y >> 24u) & 255u]) * sc;
 
             uint xb = tid * 4u;
             for (uint m = 0u; m < cnt; ++m) {
