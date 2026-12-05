@@ -35,6 +35,7 @@ static constexpr uint32_t VK_STYPE_COOP_MAT_FEATURES = 1000506000u;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -475,6 +476,18 @@ struct VkCtx {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &mb, 0, nullptr, 0, nullptr);
     }
+    void compute_to_transfer_barrier() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                           VK_ACCESS_SHADER_WRITE_BIT, 0x00000800u};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    void transfer_to_host_barrier() {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                           VK_ACCESS_TRANSFER_WRITE_BIT, 0x00002000u};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, 0x00004000u,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
 
     template <typename PC>
     void dispatch(const Pipe& p, const PC& pc, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
@@ -635,6 +648,7 @@ struct Qwen4Engine {
 
     // DFlash2 5-layer speculative drafter (block_size=8, sliding_window=2048)
     bool has_dflash2 = false;
+    bool df_kv_valid = true;
     uint32_t df_n_layers = 5, df_I = 6144, df_nq = 16, df_nkv = 2, df_hd = 128;
     uint32_t df_W = 2048, df_block = 8, df_mask_tok = 248077, df_rank = 256, df_topk = 16;
     float df_eps = 1e-6f, df_rope_theta = 1e7f, df_out_mult = 1.0f;
@@ -1068,7 +1082,11 @@ struct Qwen4Engine {
                     df_cb_size = (size_t)dm.get("cpu_nbytes")->as_int();
                     df_cb_fd = ::open((model_dir + "/dflash2_cb_cpu.bin").c_str(), O_RDONLY);
                     if (df_cb_fd >= 0) {
-                        df_cb_mmap = (const uint16_t*)::mmap(nullptr, df_cb_size, PROT_READ, MAP_PRIVATE, df_cb_fd, 0);
+                        void* mp = ::mmap(nullptr, df_cb_size, PROT_READ, MAP_PRIVATE, df_cb_fd, 0);
+                        if (mp == MAP_FAILED) {
+                            ::close(df_cb_fd); df_cb_fd = -1;
+                        } else {
+                        df_cb_mmap = (const uint16_t*)mp;
                         madvise((void*)df_cb_mmap, df_cb_size, MADV_RANDOM);
                         df_hproj_ptr = df_cb_mmap + ((size_t)ct->get("hidden_projection")->get("off")->as_int() / 2);
                         df_pred_cb   = df_cb_mmap + ((size_t)ct->get("predecessor_codebook")->get("off")->as_int() / 2);
@@ -1079,6 +1097,7 @@ struct Qwen4Engine {
                         has_dflash2 = true;
                         std::fprintf(stderr, "DFlash2 loaded: %u layers, block=%u, W=%u, gpu=%.1f MiB, kv=%.1f MiB, ring=%.1f MiB\n",
                                      df_n_layers, df_block, df_W, df_gpu_sz / 1048576.0, df_kv_buf.size / 1048576.0, state_ring_buf.size / 1048576.0);
+                        }
                     }
                 }
                 vk.free_buf(stg_d);
@@ -1157,12 +1176,13 @@ struct Qwen4Engine {
                     while (off < sz) {
                         size_t want = std::min(buf.size(), sz - off);
                         ssize_t n = ::pread(fd, buf.data(), want, (off_t)off);
-                        if (n <= 0) break;
+                        if (n < 0) { if (errno == EINTR) continue; break; }
+                        if (n == 0) break;
                         off += (size_t)n;
                     }
                     madvise((void*)ptr, sz, MADV_RANDOM);
                     double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    std::fprintf(stderr, "[prewarm] %s (%.2f GB) resident in RAM in %.2fs\n", label, sz / 1e9, s);
+                    std::fprintf(stderr, "[prewarm] %s (%.2f/%.2f GB) resident in RAM in %.2fs\n", label, off / 1e9, sz / 1e9, s);
                 };
                 warm_fd(efd, esz, eptr, "embed_bf16.bin");
                 warm_fd(dfd, dsz, dptr, "dflash2_cb_cpu.bin");
@@ -1187,6 +1207,7 @@ struct Qwen4Engine {
     void reset_state() {
         state_tokens.clear();
         ckpts.clear();
+        df_kv_valid = true;
         vk.begin_cmd();
         vkCmdFillBuffer(vk.cb, state_buf.buf, 0, state_buf.size, 0);
         vk.end_submit_wait();
@@ -1205,8 +1226,10 @@ struct Qwen4Engine {
         while (done < state_buf.size) {
             uint64_t chunk = std::min<uint64_t>(state_buf.size - done, staging_kv.size);
             vk.begin_cmd();
+            vk.compute_to_transfer_barrier();
             VkBufferCopy cpy{done, 0, chunk};
             vkCmdCopyBuffer(vk.cb, state_buf.buf, staging_kv.buf, 1, &cpy);
+            vk.transfer_to_host_barrier();
             vk.end_submit_wait();
             std::memcpy(cp.state.data() + done, staging_kv.mapped, (size_t)chunk);
             done += chunk;
@@ -1741,7 +1764,7 @@ struct Qwen4Engine {
         vk.barrier();
         vk.dispatch(vk.p_hc_down_silu, PCHCDownSilu{la.ahc_down.w, la.ahc_down.s, s_xn, s_hc_lo, hc_lr, hc_dim, 1u, inv_hc}, (hc_lr + 3u) / 4u, 1, 1);
         vk.barrier();
-        vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{la.ahc_up.w, la.ahc_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 8u, 1, 1);
+        vk.dispatch(vk.p_hc_up_mix, PCHCUpMix{la.ahc_up.w, la.ahc_up.s, s_hc_lo, s_xn, s_mixed, H, hc_lr, inv_hc}, H / 32u, 1, 1);
         vk.barrier();
         vk.linear_fp8(la.q_proj, s_mixed, s_qfull, n_q * 2 * head_dim, H, 1);
         vk.linear_fp8(la.k_proj, s_mixed, s_k, n_kv * head_dim, H, 1);
@@ -1785,7 +1808,7 @@ struct Qwen4Engine {
     }
 
     // Run 5-layer DFlash2 block_size=8 forward + target lm_head + top-16 + CPU greedy selector walk -> 7 draft tokens
-    void dflash2_draft_block(uint32_t anchor_tok, uint32_t anchor_pos, uint32_t out_draft[7]) {
+    void dflash2_draft_block(uint32_t anchor_tok, uint32_t anchor_pos, uint32_t K_want, uint32_t out_draft[7]) {
         float* emb_dst = (float*)((uint8_t*)host_io.mapped + h_df_emb_off);
         const uint16_t* row_a = emb_ptr + (uint64_t)anchor_tok * H;
         const uint16_t* row_m = emb_ptr + (uint64_t)df_mask_tok * H;
@@ -1796,7 +1819,7 @@ struct Qwen4Engine {
         }
 
         const uint32_t B = df_block; // 8
-        const uint32_t n_prop = B - 1u; // 7
+        const uint32_t n_prop = std::min<uint32_t>(std::max<uint32_t>(K_want, 1u), B - 1u);
         const float attn_scale = 1.0f / std::sqrt((float)df_hd);
 
         vk.begin_cmd();
@@ -1860,7 +1883,7 @@ struct Qwen4Engine {
         vk.dispatch(vk.p_df_topk1, PCDfTopK1{s_logits, s_df_t1v, s_df_t1i, V, n_prop}, 256, n_prop, 1);
         vk.barrier();
         vk.dispatch(vk.p_df_topk2, PCDfTopK2{s_df_t1v, s_df_t1i, s_df_t2v, s_df_t2i, n_prop, df_out_mult}, 1, n_prop, 1);
-        vk.transfer_barrier();
+        vk.compute_to_transfer_barrier();
 
         VkBufferCopy ch{hs_prop - df_scratch_buf.addr, h_df_h_off, (uint64_t)n_prop * H * 4ull};
         VkBufferCopy cv{s_df_t2v - df_scratch_buf.addr, h_df_t2v_off, (uint64_t)n_prop * 16ull * 4ull};
@@ -1868,6 +1891,7 @@ struct Qwen4Engine {
         vkCmdCopyBuffer(vk.cb, df_scratch_buf.buf, host_io.buf, 1, &ch);
         vkCmdCopyBuffer(vk.cb, df_scratch_buf.buf, host_io.buf, 1, &cv);
         vkCmdCopyBuffer(vk.cb, df_scratch_buf.buf, host_io.buf, 1, &ci);
+        vk.transfer_to_host_barrier();
         vk.end_submit_wait();
 
         // CPU greedy candidate selector walk (<0.1 ms, 0 VRAM codebooks!)
@@ -2027,6 +2051,7 @@ struct Qwen4Engine {
         f.read(magic, 4); f.read((char*)&ver, 4); f.read((char*)&n_tok, 4);
         if (!f || std::memcmp(magic, "Q4KV", 4) != 0 || ver != 1 || n_tok > max_ctx) return false;
         ckpts.clear();
+        df_kv_valid = false;
         state_tokens.resize(n_tok);
         if (n_tok > 0) f.read((char*)state_tokens.data(), (std::streamsize)n_tok * 4);
 
@@ -2123,7 +2148,7 @@ int main(int argc, char** argv) {
                     uint32_t K = std::min<uint32_t>(std::min<uint32_t>(eng.spec_k, 7u), (uint32_t)(cli_gen - gen.size()));
                     uint32_t draft[7];
                     auto _td0 = std::chrono::steady_clock::now();
-                    eng.dflash2_draft_block(next_tok, anchor_pos, draft);
+                    eng.dflash2_draft_block(next_tok, anchor_pos, K, draft);
                     auto _td1 = std::chrono::steady_clock::now();
                     cli_draft_ms += std::chrono::duration<double, std::milli>(_td1 - _td0).count();
                     uint32_t vtoks[8]; vtoks[0] = next_tok;
@@ -2204,17 +2229,24 @@ int main(int argc, char** argv) {
 
             auto t0 = std::chrono::steady_clock::now();
             bool need_host_logits = (temp > 0.0f);
+            if (need_host_logits) eng.df_kv_valid = false;
             uint32_t first_tok = eng.eos_id;
+            uint32_t last_prefill_B = 1u;
             for (size_t off = cached; off < prompt.size(); ) {
                 size_t step = std::min<size_t>(MAX_BATCH, prompt.size() - off);
+                size_t next_4k = ((off / 4096u) + 1u) * 4096u;
+                if (next_4k < turn_ckpt_pos && off + step > next_4k) {
+                    step = next_4k - off;
+                }
                 if (turn_ckpt_pos > off && off + step > turn_ckpt_pos) {
                     step = turn_ckpt_pos - off;
                 }
                 uint32_t B = (uint32_t)step;
+                last_prefill_B = B;
                 bool last = (off + B == prompt.size());
                 uint32_t argm = eng.forward_batch(prompt.data() + off, B, last, last && need_host_logits);
                 if (last) first_tok = need_host_logits ? eng.sample_from_host_logits(temp, top_p, top_k_s, pres_pen, {}, rng) : argm;
-                if (eng.has_dflash2 && !need_host_logits && prompt.size() <= eng.df_W) {
+                if (eng.has_dflash2 && !need_host_logits && prompt.size() <= eng.df_W && eng.df_kv_valid) {
                     eng.dflash2_inject_ctx((uint32_t)off, B);
                 }
                 if (eng.has_mtp && !need_host_logits && prompt.size() <= 512) {
@@ -2241,7 +2273,7 @@ int main(int argc, char** argv) {
             bool do_stream = req.get("stream") ? req.get("stream")->as_bool(false) : false;
             uint32_t req_spec_k = req.get("spec_k") ? (uint32_t)req.get("spec_k")->as_int(eng.spec_k) : eng.spec_k;
             uint32_t draft_total = 0, draft_accepted = 0;
-            bool use_dflash2 = eng.has_dflash2 && req_spec_k > 0 && !need_host_logits && prompt.size() <= eng.df_W;
+            bool use_dflash2 = eng.has_dflash2 && eng.df_kv_valid && req_spec_k > 0 && !need_host_logits && prompt.size() <= eng.df_W;
             bool use_mtp = !use_dflash2 && eng.has_mtp && req_spec_k > 0 && !need_host_logits && prompt.size() <= 512;
             if (max_new > 0) {
                 gen.push_back(first_tok);
@@ -2253,7 +2285,7 @@ int main(int argc, char** argv) {
                         if (anchor_pos + 9u >= eng.max_ctx) break;
                         uint32_t K = std::min<uint32_t>(std::min<uint32_t>(req_spec_k, 7u), (uint32_t)(max_new - gen.size()));
                         uint32_t draft[7];
-                        eng.dflash2_draft_block(cur_tok, anchor_pos, draft);
+                        eng.dflash2_draft_block(cur_tok, anchor_pos, K, draft);
                         uint32_t vtoks[8]; vtoks[0] = cur_tok;
                         for (uint32_t k = 0; k < K; ++k) vtoks[k + 1] = draft[k];
                         draft_total += K;
@@ -2283,7 +2315,7 @@ int main(int argc, char** argv) {
                     }
                 } else if (use_mtp && !is_stop(cur_tok) && gen.size() < max_new) {
                     // Last prefill batch size was ((prompt.size() - cached - 1) % MAX_BATCH) + 1
-                    uint32_t last_b = (uint32_t)((prompt.size() - cached - 1) % MAX_BATCH);
+                    uint32_t last_b = last_prefill_B - 1u;
                     eng.copy_mtp_h(eng.s_mtp_h_save + (uint64_t)last_b * eng.hc * eng.H * 4ull, eng.s_mtp_h_cur);
                     uint32_t mtp_pos = (uint32_t)prompt.size() - 1u;
                     while (gen.size() < max_new && !is_stop(cur_tok)) {
